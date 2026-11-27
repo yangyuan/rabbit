@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rabbit-bot"
+version = "0.2.0"
+description = "Async Windows and macOS desktop automation through Python FFI"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Yuan Yang" }]
+dependencies = [
+    "Pillow>=10.4",
+]
+classifiers = [
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+]
+
+[project.urls]
+Homepage = "https://github.com/yangyuan/rabbit"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["rabbit", "rabbit.*"]

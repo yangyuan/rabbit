@@ -1,8 +1,9 @@
 .idea
-.vs
-dist
-packages
-x64
-[Dd]ebug
-[Rr]elease
-StyleCop.Cache
+.DS_Store
+.venv/
+__pycache__/
+*.egg-info/
+build/
+dist/
+node_modules/
+*.tgz

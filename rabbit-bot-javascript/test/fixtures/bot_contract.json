@@ -1,0 +1,11 @@
+{
+  "screen": [4, 4, 8, 8],
+  "color_region": [2, 2, 2, 2],
+  "color": 16711680,
+  "normalized_match": [1, 1],
+  "native_match": [3, 3],
+  "window_rect": [1, 1, 2, 2],
+  "text": "A\u4f60\ud83d\ude00",
+  "portable_keys": ["F12", "}", "Primary+A", "Ctrl++"],
+  "unsupported_capabilities": ["global_hotkeys", "multi_monitor", "cursor_hash"]
+}

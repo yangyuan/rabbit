@@ -1,0 +1,25 @@
+{
+  "name": "rabbit-bot",
+  "version": "0.2.0",
+  "description": "Async Windows and macOS desktop automation using node:ffi",
+  "license": "MIT",
+  "author": "Yuan Yang",
+  "main": "src/index.js",
+  "exports": "./src/index.js",
+  "type": "commonjs",
+  "os": ["win32", "darwin"],
+  "cpu": ["x64", "arm64"],
+  "files": ["src", "examples", "README.md", "LICENSE"],
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "example": "node examples/basic.js"
+  },
+  "dependencies": {
+    "sharp": "^0.34.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yangyuan/rabbit.git",
+    "directory": "rabbit-bot-javascript"
+  }
+}
