@@ -2,8 +2,11 @@ from contextlib import closing, contextmanager
 import ctypes
 import ctypes.util
 import logging
+import math
+import struct
 import time
 import weakref
+import zlib
 
 from .._contracts import Frame, RabbitError, Screen
 
@@ -67,6 +70,9 @@ class Backend:
         self.objc_message = ctypes.CFUNCTYPE(pointer, pointer, pointer)(("objc_msgSend", self.objc))
         self.objc_pid = ctypes.CFUNCTYPE(int32, pointer, pointer)(("objc_msgSend", self.objc))
         self.objc_message_pid = ctypes.CFUNCTYPE(pointer, pointer, pointer, int32)(("objc_msgSend", self.objc))
+        self.objc_responds = ctypes.CFUNCTYPE(ctypes.c_bool, pointer, pointer, pointer)(("objc_msgSend", self.objc))
+        self.objc_point = ctypes.CFUNCTYPE(Point, pointer, pointer)(("objc_msgSend", self.objc))
+        self.objc_image = ctypes.CFUNCTYPE(pointer, pointer, pointer, pointer, pointer, pointer)(("objc_msgSend", self.objc))
         self.pool_push = bind(self.objc, "objc_autoreleasePoolPush", pointer, [])
         self.pool_pop = bind(self.objc, "objc_autoreleasePoolPop", None, [pointer])
         self.release = bind(self.cf, "CFRelease", None, [pointer])
@@ -158,10 +164,6 @@ class Backend:
                 "Privacy & Security > Device Control and Data Access "
                 "(Accessibility on older macOS versions)."
             )
-
-    def _require_ax(self):
-        if not self.ax_access():
-            raise RabbitError("permission_denied", "Enable Accessibility access for the process running this script")
 
     def _key(self, key, down, flags):
         event = self.key_event(None, key, down)
@@ -285,8 +287,6 @@ class Backend:
     def capture(self):
         if self.capture_display is None:
             raise RabbitError("unsupported", "This macOS release does not provide synchronous CoreGraphics capture")
-        if not self.capture_access():
-            raise RabbitError("permission_denied", "Enable Screen Recording access for the process running this script")
         with self._owned(self.capture_display(self.main_display())) as image:
             if not image:
                 raise RabbitError("platform_error", "CoreGraphics capture returned no image; the API may be unavailable on this OS")
@@ -315,7 +315,6 @@ class Backend:
         raise RabbitError(code, f"Cannot read {name} (AXError {status})")
 
     def _iter_windows(self, bundle_id=""):
-        self._require_ax()
         deadline = time.monotonic() + 5
         seen = set()
         with self._owned(self.window_info(0, 0)) as info:
@@ -353,7 +352,6 @@ class Backend:
                                 continue
                             self.ax_timeout(window, 0.25)
                             yield window, process.value, identifier
-        self._require_ax()
 
     def _string_value(self, value):
         if not value or self.type_id(value) != self.string_type():
@@ -424,7 +422,6 @@ class Backend:
             self.pool_pop(pool)
 
     def focused_window(self):
-        self._require_ax()
         process = self._frontmost_pid()
         if process <= 0:
             return None
@@ -439,7 +436,6 @@ class Backend:
         return None
 
     def window_rect(self, window):
-        self._require_ax()
         with self._owned(self._attribute(window.pointer, "AXPosition")) as position:
             with self._owned(self._attribute(window.pointer, "AXSize")) as size:
                 if not position or not size or self.type_id(position) != self.ax_value_type() or self.type_id(size) != self.ax_value_type():
@@ -454,3 +450,42 @@ class Backend:
 
     def cursor_id(self):
         raise RabbitError("unsupported", "Cursor resource identifiers are Windows-specific")
+
+    def cursor_hash(self):
+        pool = self.pool_push()
+        try:
+            cursor_class = self.objc_class(b"NSCursor")
+            selector = self.objc_selector(b"currentSystemCursor")
+            if not cursor_class or not self.objc_responds(
+                cursor_class, self.objc_selector(b"respondsToSelector:"), selector
+            ):
+                raise RabbitError("unsupported", "NSCursor.currentSystemCursor is unavailable")
+            cursor = self.objc_message(cursor_class, selector)
+            if not cursor:
+                raise RabbitError("unsupported", "The system cursor image is unavailable")
+            source = self.objc_message(cursor, self.objc_selector(b"image"))
+            if not source:
+                raise RabbitError("unsupported", "The system cursor has no image")
+            hotspot = self.objc_point(cursor, self.objc_selector(b"hotSpot"))
+            if not math.isfinite(hotspot.x) or not math.isfinite(hotspot.y):
+                raise RabbitError("platform_error", "The system cursor has an invalid hotspot")
+            image = self.objc_image(
+                source, self.objc_selector(b"CGImageForProposedRect:context:hints:"), None, None, None
+            )
+            if not image:
+                raise RabbitError("unsupported", "Cannot obtain the system cursor pixels")
+            width, height = self.image_width(image), self.image_height(image)
+            if not (0 < width <= 4096 and 0 < height <= 4096):
+                raise RabbitError("unsupported", "Invalid or oversized cursor image")
+            pixels = ctypes.create_string_buffer(width * height * 4)
+            with self._owned(self.color_space(self.srgb)) as space:
+                if not space:
+                    raise RabbitError("platform_error", "Cannot create the cursor color space")
+                with self._owned(self.bitmap_context(pixels, width, height, 8, width * 4, space, 0x4001)) as context:
+                    if not context:
+                        raise RabbitError("platform_error", "Cannot convert cursor pixels")
+                    self.draw_image(context, Rect(Point(0, 0), Size(width, height)), image)
+            header = struct.pack("<IIdd", width, height, hotspot.x or 0.0, hotspot.y or 0.0)
+            return zlib.crc32(pixels.raw, zlib.crc32(header))
+        finally:
+            self.pool_pop(pool)

@@ -74,6 +74,7 @@ class Rabbit {
     text(name, 'capability');
     const supported = ['input', 'capture', 'windows', 'normalized_dpi', 'native_dpi', 'cancellation'];
     if (this.platform === 'win32') supported.push('vkey', 'cursor_id');
+    if (this.platform === 'darwin') supported.push('cursor_hash');
     return ['win32', 'darwin'].includes(this.platform) && supported.includes(name);
   }
 
@@ -240,13 +241,15 @@ class Rabbit {
     });
   }
 
-  async findcolor(color, x, y, width, height, tolerance) {
-    arity(arguments, 6);
+  async findcolor(color, x, y, width, height, tolerance, adaptive = false) {
+    arity(arguments, 6, 7);
     color = integer(color, 'color', 0, 0xffffff);
     x = integer(x, 'x', 0, 32767); y = integer(y, 'y', 0, 32767);
     width = integer(width, 'width', 1, 32768); height = integer(height, 'height', 1, 32768);
     tolerance = number(tolerance, 'tolerance', 0, 1);
-    return this._operation(async () => images.findColor(await this._capture(), color, x, y, width, height, tolerance, () => this._checkpoint()));
+    if (typeof adaptive !== 'boolean') throw new RabbitError('invalid_argument', 'adaptive must be a boolean');
+    if (adaptive && color === 0) throw new RabbitError('invalid_argument', 'Adaptive matching requires a non-black reference color');
+    return this._operation(async () => images.findColor(await this._capture(), color, x, y, width, height, tolerance, () => this._checkpoint(), adaptive));
   }
 
   _remember(window) {
@@ -330,7 +333,11 @@ class Rabbit {
   }
 
   async mouse_get_cursor() { arity(arguments, 0); return this.mouse_get_cursor_id(); }
-  async mouse_get_cursor_hash() { arity(arguments, 0); throw new RabbitError('unsupported', 'Cursor hashes are not supported'); }
+  async mouse_get_cursor_hash() {
+    arity(arguments, 0);
+    if (this.platform !== 'darwin') throw new RabbitError('unsupported', 'Cursor image hashes are currently supported on macOS only');
+    return this._operation(() => this._native('cursor_hash'));
+  }
   async system_hotkey() { arity(arguments, 3); throw new RabbitError('unsupported', 'Global hotkeys are not supported in this bot version'); }
 }
 

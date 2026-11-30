@@ -72,6 +72,8 @@ class Rabbit:
         supported = {"input", "capture", "windows", "normalized_dpi", "native_dpi", "cancellation"}
         if self.platform == "win32":
             supported.update(("vkey", "cursor_id"))
+        if self.platform == "darwin":
+            supported.add("cursor_hash")
         return self.platform in ("win32", "darwin") and name in supported
 
     def log(self, message: str) -> None:
@@ -232,14 +234,18 @@ class Rabbit:
             frame = await self._capture()
             return frame.width, frame.height, frame.rgba
 
-    async def findcolor(self, color: int, x: int, y: int, width: int, height: int, tolerance: float) -> tuple[int, int]:
+    async def findcolor(self, color: int, x: int, y: int, width: int, height: int, tolerance: float, adaptive: bool = False) -> tuple[int, int]:
         color = integer(color, "color", 0, 0xffffff)
         x, y = integer(x, "x", 0, 32767), integer(y, "y", 0, 32767)
         width, height = integer(width, "width", 1, 32768), integer(height, "height", 1, 32768)
         tolerance = number(tolerance, "tolerance", 0, 1)
+        if type(adaptive) is not bool:
+            raise RabbitError("invalid_argument", "adaptive must be a boolean")
+        if adaptive and color == 0:
+            raise RabbitError("invalid_argument", "Adaptive matching requires a non-black reference color")
         async with self._operation():
             frame = await self._capture()
-            return await self._thread(_images.find_color, frame, color, x, y, width, height, tolerance)
+            return await self._thread(_images.find_color, frame, color, x, y, width, height, tolerance, adaptive)
 
     def _remember(self, window) -> int:
         if window is None:
@@ -314,7 +320,10 @@ class Rabbit:
         return await self.mouse_get_cursor_id()
 
     async def mouse_get_cursor_hash(self) -> int:
-        raise RabbitError("unsupported", "Cursor hashes are not supported")
+        if self.platform != "darwin":
+            raise RabbitError("unsupported", "Cursor image hashes are currently supported on macOS only")
+        async with self._operation():
+            return await self._native("cursor_hash")
 
     async def system_hotkey(self, identifier, keycode, modifiers) -> None:
         raise RabbitError("unsupported", "Global hotkeys are not supported in this bot version")

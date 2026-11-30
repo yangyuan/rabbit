@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { test } = require('node:test');
+const { crc32 } = require('node:zlib');
 const packagePath = process.env.RABBIT_TEST_PACKAGE || path.join(path.dirname(__dirname), 'src');
 const { Rabbit } = require(packagePath);
 const { keyChord } = require(path.join(path.dirname(__dirname), 'src', 'contracts'));
@@ -107,6 +108,76 @@ test('capture, matching, and pointer coordinates agree', async () => {
   assert.deepEqual(await bot.position(), [6, 4]);
 });
 
+test('adaptive color matching uses one capture and reference', async () => {
+  for (const sample of fixture.lighting_samples) {
+    const { bot, backend } = context();
+    backend.screen = () => ({ width: 5, height: 5, pixel_width: 5, pixel_height: 5 });
+    const rgba = Buffer.alloc(100, Buffer.from([16, 32, 48, 255]));
+    rgba.set(sample.rgb, 48);
+    let captures = 0;
+    backend.capture = () => { captures++; return { width: 5, height: 5, rgba }; };
+    assert.deepEqual(await bot.findcolor(0x902020, 0, 0, 5, 5, 0.3, true), sample.match ? [2, 2] : [-1, -1], sample.name);
+    assert.equal(captures, 1);
+  }
+});
+
+test('adaptive color mode keeps legacy behavior as the default', async () => {
+  const { bot, backend } = context();
+  backend.screen = () => ({ width: 1, height: 1, pixel_width: 1, pixel_height: 1 });
+  backend.capture = () => ({ width: 1, height: 1, rgba: Buffer.from([36, 8, 8, 255]) });
+  assert.deepEqual(await bot.findcolor(0x902020, 0, 0, 1, 1, 0.3), [-1, -1]);
+  assert.deepEqual(await bot.findcolor(0x902020, 0, 0, 1, 1, 0, true), [0, 0]);
+});
+
+test('adaptive color matching has no target size requirement', async () => {
+  for (const extent of [1, 3, 5]) {
+    const { bot, backend } = context();
+    backend.screen = () => ({ width: 7, height: 7, pixel_width: 7, pixel_height: 7 });
+    const rgba = Buffer.alloc(196, Buffer.from([16, 32, 48, 255]));
+    const start = 3 - Math.floor(extent / 2);
+    for (let row = start; row < start + extent; row++) {
+      for (let column = start; column < start + extent; column++) rgba.set([36, 8, 8], (row * 7 + column) * 4);
+    }
+    backend.capture = () => ({ width: 7, height: 7, rgba });
+    assert.deepEqual(await bot.findcolor(0x902020, 0, 0, 7, 7, 0.3, true), [3, 3]);
+  }
+});
+
+test('adaptive color statistics are limited to the search region', async () => {
+  const { bot, backend } = context();
+  backend.screen = () => ({ width: 7, height: 7, pixel_width: 7, pixel_height: 7 });
+  const rgba = Buffer.alloc(196, 255);
+  for (let row = 2; row < 5; row++) {
+    for (let column = 2; column < 5; column++) rgba.set([1, 2, 3], (row * 7 + column) * 4);
+  }
+  rgba.set([18, 4, 4], 96);
+  backend.capture = () => ({ width: 7, height: 7, rgba });
+  assert.deepEqual(await bot.findcolor(0x902020, 2, 2, 3, 3, 0.3, true), [3, 3]);
+});
+
+test('adaptive color prefers nearest center and respects bounds', async () => {
+  const { bot, backend } = context();
+  backend.screen = () => ({ width: 7, height: 7, pixel_width: 7, pixel_height: 7 });
+  const rgba = Buffer.alloc(196, Buffer.from([16, 32, 48, 255]));
+  for (const [row, column, color] of [[0, 0, [144, 32, 32]], [1, 1, [144, 32, 32]], [4, 4, [36, 8, 8]]]) {
+    rgba.set(color, (row * 7 + column) * 4);
+  }
+  backend.capture = () => ({ width: 7, height: 7, rgba });
+  assert.deepEqual(await bot.findcolor(0x902020, 1, 1, 5, 5, 0.3, true), [4, 4]);
+  assert.deepEqual(await bot.findcolor(0x902020, 5, 5, 2, 2, 0.3, true), [-1, -1]);
+});
+
+test('adaptive color validation happens before capture', async () => {
+  const { bot, backend } = context();
+  let captures = 0;
+  backend.capture = () => { captures++; throw new Error('Unexpected capture'); };
+  for (const adaptive of [null, 1, 'true']) {
+    await assert.rejects(bot.findcolor(0x902020, 0, 0, 4, 4, 0.3, adaptive), { code: 'invalid_argument' });
+  }
+  await assert.rejects(bot.findcolor(0, 0, 0, 4, 4, 0.3, true), { code: 'invalid_argument' });
+  assert.equal(captures, 0);
+});
+
 test('window references and mode reset', async () => {
   const { bot } = context();
   let reference = await bot.window_focused();
@@ -197,6 +268,134 @@ test('clicks and optional capabilities', async () => {
   await assert.rejects(bot.mouse_get_cursor_hash(), { code: 'unsupported' });
 });
 
+test('cursor IDs, their alias, and macOS hashes have distinct capabilities', async () => {
+  const { bot, backend } = context();
+  let calls = 0;
+  backend.cursor_hash = () => { calls++; return 0x89abcdef; };
+  assert.equal(bot.capability('cursor_id'), true);
+  assert.equal(bot.capability('cursor_hash'), false);
+  assert.equal(await bot.mouse_get_cursor_id(), 42);
+  assert.equal(await bot.mouse_get_cursor(), 42);
+
+  const mac = new Rabbit({ backend, platform: 'darwin' });
+  assert.equal(mac.capability('cursor_id'), false);
+  assert.equal(mac.capability('cursor_hash'), true);
+  assert.equal(await mac.mouse_get_cursor_hash(), 0x89abcdef);
+  mac.coordinate_mode('native');
+  assert.equal(await mac.mouse_get_cursor_hash(), 0x89abcdef);
+  await assert.rejects(mac.mouse_get_cursor_id(), { code: 'unsupported' });
+  await assert.rejects(mac.mouse_get_cursor(), { code: 'unsupported' });
+  await assert.rejects(mac.mouse_get_cursor_hash('extra'), { code: 'invalid_argument' });
+  mac.cancel();
+  await assert.rejects(mac.mouse_get_cursor_hash(), { code: 'cancelled' });
+  assert.equal(calls, 2);
+});
+
+function macCursorBackend() {
+  const { Backend } = require(path.join(path.dirname(__dirname), 'src', 'backends', 'darwin'));
+  const backend = Object.create(Backend.prototype);
+  const state = { pixels: Buffer.from('ff0000ff00800080', 'hex'), hotspot: [1.25, 0.5], image: 105n, released: [], pools: [] };
+  let pixels;
+  backend.native = {
+    poolPush: () => 101n,
+    poolPop: pool => state.pools.push(pool),
+    getClass: name => { assert.equal(name, 'NSCursor'); return 102n; },
+    selector: name => name,
+    imageWidth: () => 2,
+    imageHeight: () => 1,
+    srgb: 106n,
+    colorSpace: space => { assert.equal(space, 106n); return 107n; },
+    bitmap: (buffer, ...arguments_) => {
+      assert.deepEqual(arguments_, [2, 1, 8, 8, 107n, 0x4001]);
+      pixels = buffer;
+      return 108n;
+    },
+    drawImage: (context, ...arguments_) => {
+      assert.equal(context, 108n);
+      assert.deepEqual(arguments_, [0, 0, 2, 1, state.image]);
+      state.pixels.copy(pixels);
+    },
+    release: pointer => state.released.push(pointer),
+  };
+  backend._message = (result, receiver, selector, arguments_ = []) => {
+    if (selector === 'respondsToSelector:') {
+      assert.equal(receiver, 102n);
+      assert.deepEqual(arguments_, [['pointer', 'currentSystemCursor']]);
+      return 1;
+    }
+    if (selector === 'currentSystemCursor') { assert.equal(receiver, 102n); return 103n; }
+    if (selector === 'image') { assert.equal(receiver, 103n); return 104n; }
+    assert.equal(selector, 'CGImageForProposedRect:context:hints:');
+    assert.equal(receiver, 104n);
+    assert.deepEqual(arguments_, [['pointer', null], ['pointer', null], ['pointer', null]]);
+    return state.image;
+  };
+  backend._structure = (receiver, selector, length) => {
+    assert.deepEqual([receiver, selector, length], [103n, 'hotSpot', 16]);
+    const buffer = Buffer.alloc(16);
+    buffer.writeDoubleLE(state.hotspot[0], 0);
+    buffer.writeDoubleLE(state.hotspot[1], 8);
+    return buffer;
+  };
+  return { backend, state };
+}
+
+test('macOS cursor hash format and native lifetimes', () => {
+  const { backend, state } = macCursorBackend();
+  const header = Buffer.from('0200000001000000' + '000000000000f43f' + '000000000000e03f', 'hex');
+  assert.equal(backend.cursor_hash(), crc32(Buffer.concat([header, state.pixels])));
+  assert.deepEqual(state.released, [108n, 107n]);
+  assert.deepEqual(state.pools, [101n]);
+});
+
+test('macOS cursor hashes depend on pixels and hotspot, not native pointers', () => {
+  const { backend, state } = macCursorBackend();
+  const original = backend.cursor_hash();
+  state.image = 205n;
+  assert.equal(backend.cursor_hash(), original);
+  state.pixels[0] = 254;
+  assert.notEqual(backend.cursor_hash(), original);
+  state.pixels[0] = 255;
+  state.hotspot[0] = 1.5;
+  assert.notEqual(backend.cursor_hash(), original);
+});
+
+test('macOS missing cursor APIs and images are explicitly unsupported', () => {
+  for (const missing of ['respondsToSelector:', 'currentSystemCursor', 'image', 'CGImageForProposedRect:context:hints:']) {
+    const { backend, state } = macCursorBackend();
+    const message = backend._message;
+    backend._message = (result, receiver, selector, ...arguments_) => selector === missing ? 0n : message(result, receiver, selector, ...arguments_);
+    assert.throws(() => backend.cursor_hash(), { code: 'unsupported' });
+    assert.deepEqual(state.released, []);
+    assert.deepEqual(state.pools, [101n]);
+  }
+});
+
+test('macOS cursor conversion failures release owned objects', () => {
+  for (const [method, released] of [['colorSpace', []], ['bitmap', [107n]]]) {
+    const { backend, state } = macCursorBackend();
+    backend.native[method] = () => 0n;
+    assert.throws(() => backend.cursor_hash(), { code: 'platform_error' });
+    assert.deepEqual(state.released, released);
+    assert.deepEqual(state.pools, [101n]);
+  }
+  const { backend, state } = macCursorBackend();
+  backend.native.drawImage = () => { throw new Error('drawing failed'); };
+  assert.throws(() => backend.cursor_hash(), /drawing failed/);
+  assert.deepEqual(state.released, [108n, 107n]);
+  assert.deepEqual(state.pools, [101n]);
+});
+
+test('macOS invalid cursor sizes are rejected before allocation', () => {
+  for (const width of [0, 4097]) {
+    const { backend, state } = macCursorBackend();
+    backend.native.imageWidth = () => width;
+    assert.throws(() => backend.cursor_hash(), { code: 'unsupported' });
+    assert.deepEqual(state.released, []);
+    assert.deepEqual(state.pools, [101n]);
+  }
+});
+
 test('pause, resume, and cancellation', { timeout: 5000 }, async () => {
   const { bot, backend } = context();
   bot.pause();
@@ -260,13 +459,51 @@ test('macOS input preflight does not warn when permission is confirmed', testCon
   assert.equal(warning.mock.callCount(), 0);
 });
 
+test('macOS denied preflight does not block capture', () => {
+  const { backend, state } = macCursorBackend();
+  const preflights = [];
+  backend.native.inputAccess = () => { preflights.push('input'); return 0; };
+  backend.native.captureAccess = () => { preflights.push('capture'); return 0; };
+  backend.native.axAccess = () => { preflights.push('ax'); return 0; };
+  backend.native.display = () => 1;
+  let captures = 0;
+  backend.native.capture = display => { assert.equal(display, 1); captures++; return state.image; };
+  assert.deepEqual(backend.permissions(), [false, false, false]);
+  assert.deepEqual(backend.capture(), { width: 2, height: 1, rgba: state.pixels });
+  assert.equal(captures, 1);
+  assert.deepEqual(preflights, ['input', 'capture', 'ax']);
+  assert.deepEqual(state.released, [108n, 107n, state.image]);
+});
+
+test('macOS capture failures are reported after the native attempt', () => {
+  const { backend } = macCursorBackend();
+  let captures = 0;
+  backend.native.captureAccess = () => 0;
+  backend.native.display = () => 1;
+  backend.native.capture = () => { captures++; return 0n; };
+  assert.throws(() => backend.capture(), { code: 'platform_error', message: /CoreGraphics capture returned no image/ });
+  assert.equal(captures, 1);
+});
+
+test('macOS denied preflight does not block or reject empty window enumeration', () => {
+  const { backend, state } = macCursorBackend();
+  let enumerations = 0;
+  backend.native.axAccess = () => 0;
+  backend.native.windowInfo = () => { enumerations++; return 100n; };
+  backend.native.arrayCount = () => 0;
+  assert.deepEqual(backend.list_windows(), []);
+  assert.equal(backend.find_window('missing', ''), null);
+  assert.equal(enumerations, 2);
+  assert.deepEqual(state.released, [100n, 100n]);
+});
+
 test('macOS focused window queries the frontmost application directly', () => {
   const { Backend } = require(path.join(path.dirname(__dirname), 'src', 'backends', 'darwin'));
   const backend = Object.create(Backend.prototype);
   const calls = [];
-  backend._axAccess = () => {};
   backend._frontmostPid = () => 123;
   backend.native = {
+    axAccess: () => 0,
     axApplication(process) { calls.push(['application', process]); return 100n; },
     axTimeout(pointer, seconds) { calls.push(['timeout', pointer, seconds]); },
     release(pointer) { calls.push(['release', pointer]); },
@@ -287,7 +524,7 @@ test('macOS focused window queries the frontmost application directly', () => {
 test('macOS focused window handles no frontmost application', () => {
   const { Backend } = require(path.join(path.dirname(__dirname), 'src', 'backends', 'darwin'));
   const backend = Object.create(Backend.prototype);
-  backend._axAccess = () => {};
+  backend.native = { axAccess: () => 0 };
   backend._frontmostPid = () => 0;
 
   assert.equal(backend.focused_window(), null);
@@ -297,9 +534,9 @@ test('macOS focused window handles an application without a focused window', () 
   const { Backend } = require(path.join(path.dirname(__dirname), 'src', 'backends', 'darwin'));
   const backend = Object.create(Backend.prototype);
   const released = [];
-  backend._axAccess = () => {};
   backend._frontmostPid = () => 123;
   backend.native = {
+    axAccess: () => 0,
     axApplication() { return 100n; },
     axTimeout() {},
     release(pointer) { released.push(pointer); },
@@ -308,6 +545,21 @@ test('macOS focused window handles an application without a focused window', () 
 
   assert.equal(backend.focused_window(), null);
   assert.deepEqual(released, [100n]);
+});
+
+test('macOS native Accessibility denials are not suppressed', () => {
+  const { backend } = macCursorBackend();
+  const { RabbitError } = require(packagePath);
+  const denied = new RabbitError('permission_denied', 'AX read denied');
+  const attributes = [];
+  backend.native.axAccess = () => 0;
+  backend.native.axApplication = () => 100n;
+  backend.native.axTimeout = () => {};
+  backend._frontmostPid = () => 123;
+  backend._attribute = (pointer, name) => { attributes.push([pointer, name]); throw denied; };
+  assert.throws(() => backend.focused_window(), error => error === denied);
+  assert.throws(() => backend.window_rect({ pointer: 200n }), error => error === denied);
+  assert.deepEqual(attributes, [[100n, 'AXFocusedWindow'], [200n, 'AXPosition']]);
 });
 
 test('Windows enumeration unregisters callbacks on success and failure', () => {

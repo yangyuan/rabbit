@@ -1,6 +1,7 @@
 'use strict';
 
 const path = require('node:path');
+const { crc32 } = require('node:zlib');
 const { RabbitError } = require('../contracts');
 const { getFFI, bind } = require('../native');
 
@@ -174,8 +175,6 @@ class Backend {
       );
     }
   }
-  _axAccess() { if (!this.native.axAccess()) throw new RabbitError('permission_denied', 'Enable Accessibility access for the process running this script'); }
-
   _key(code, down, flags) {
     const event = this.native.keyEvent(null, code, down ? 1 : 0);
     if (!event) throw new RabbitError('platform_error', 'Cannot create keyboard event');
@@ -295,7 +294,6 @@ class Backend {
   capture() {
     const native = this.native;
     if (!native.capture) throw new RabbitError('unsupported', 'This macOS release does not provide synchronous CoreGraphics capture');
-    if (!native.captureAccess()) throw new RabbitError('permission_denied', 'Enable Screen Recording access for the process running this script');
     return this._owned(native.capture(native.display()), image => {
       if (!image) throw new RabbitError('platform_error', 'CoreGraphics capture returned no image; the API may be unavailable on this OS');
       const width = Number(native.imageWidth(image)), height = Number(native.imageHeight(image));
@@ -332,7 +330,6 @@ class Backend {
   }
 
   *_iterWindows(bundle_id = '') {
-    this._axAccess();
     const native = this.native, deadline = Date.now() + 5000, seen = new Set();
     const info = native.windowInfo(0, 0);
     if (!info) throw new RabbitError('platform_error', 'Cannot enumerate desktop windows');
@@ -370,7 +367,6 @@ class Backend {
     } finally {
       native.release(info);
     }
-    this._axAccess();
   }
 
   _stringValue(pointer) {
@@ -436,7 +432,6 @@ class Backend {
   }
 
   focused_window() {
-    this._axAccess();
     const process = this._frontmostPid();
     if (process <= 0) return null;
     return this._owned(this.native.axApplication(process), application => {
@@ -449,7 +444,6 @@ class Backend {
   }
 
   window_rect(window) {
-    this._axAccess();
     const native = this.native;
     return this._owned(this._attribute(window.pointer, 'AXPosition'), position =>
       this._owned(this._attribute(window.pointer, 'AXSize'), size => {
@@ -463,6 +457,48 @@ class Backend {
   }
 
   cursor_id() { throw new RabbitError('unsupported', 'Cursor resource identifiers are Windows-specific'); }
+
+  cursor_hash() {
+    return this._pool(() => {
+      const native = this.native;
+      const cursorClass = native.getClass('NSCursor');
+      const selector = native.selector('currentSystemCursor');
+      if (!cursorClass || !this._message('uint8', cursorClass, 'respondsToSelector:', [['pointer', selector]])) {
+        throw new RabbitError('unsupported', 'NSCursor.currentSystemCursor is unavailable');
+      }
+      const cursor = this._message('pointer', cursorClass, 'currentSystemCursor');
+      if (!cursor) throw new RabbitError('unsupported', 'The system cursor image is unavailable');
+      const source = this._message('pointer', cursor, 'image');
+      if (!source) throw new RabbitError('unsupported', 'The system cursor has no image');
+      const hotspot = this._structure(cursor, 'hotSpot', 16);
+      const hotspotX = hotspot.readDoubleLE(0), hotspotY = hotspot.readDoubleLE(8);
+      if (!Number.isFinite(hotspotX) || !Number.isFinite(hotspotY)) {
+        throw new RabbitError('platform_error', 'The system cursor has an invalid hotspot');
+      }
+      const image = this._message('pointer', source, 'CGImageForProposedRect:context:hints:', [
+        ['pointer', null], ['pointer', null], ['pointer', null],
+      ]);
+      if (!image) throw new RabbitError('unsupported', 'Cannot obtain the system cursor pixels');
+      const width = Number(native.imageWidth(image)), height = Number(native.imageHeight(image));
+      if (!(width > 0 && width <= 4096 && height > 0 && height <= 4096)) {
+        throw new RabbitError('unsupported', 'Invalid or oversized cursor image');
+      }
+      const rgba = Buffer.alloc(width * height * 4);
+      return this._owned(native.colorSpace(native.srgb), space => {
+        if (!space) throw new RabbitError('platform_error', 'Cannot create the cursor color space');
+        return this._owned(native.bitmap(rgba, width, height, 8, width * 4, space, 0x4001), context => {
+          if (!context) throw new RabbitError('platform_error', 'Cannot convert cursor pixels');
+          native.drawImage(context, 0, 0, width, height, image);
+          const header = Buffer.alloc(24);
+          header.writeUInt32LE(width, 0);
+          header.writeUInt32LE(height, 4);
+          header.writeDoubleLE(hotspotX || 0, 8);
+          header.writeDoubleLE(hotspotY || 0, 16);
+          return crc32(rgba, crc32(header));
+        });
+      });
+    });
+  }
 }
 
 module.exports = { Backend };

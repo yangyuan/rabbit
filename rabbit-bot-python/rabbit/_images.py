@@ -1,4 +1,4 @@
-from PIL import Image, ImageMath
+from PIL import Image, ImageMath, ImageStat
 
 from ._contracts import Frame, RabbitError
 
@@ -22,15 +22,25 @@ def normalize(frame: Frame, width: int, height: int) -> Frame:
     return Frame(width, height, source.tobytes())
 
 
-def find_color(frame: Frame, color: int, left: int, top: int, width: int, height: int, tolerance: float) -> tuple[int, int]:
+def find_color(frame: Frame, color: int, left: int, top: int, width: int, height: int, tolerance: float, adaptive: bool = False) -> tuple[int, int]:
     if left + width > frame.width or top + height > frame.height:
         raise RabbitError("invalid_argument", "Search rectangle must fit inside the primary display")
     region = image(frame).crop((left, top, left + width, top + height)).convert("RGB")
     channels = tuple(channel.convert("I") for channel in region.split())
     target = ((color >> 16) & 255, (color >> 8) & 255, color & 255)
     limit = int(tolerance * 512 * 0.618)
+    target_brightness = sum(target)
+    minimum_brightness = max(12, sum(ImageStat.Stat(region).mean) * 0.1) if adaptive else 0
 
     def expression(bands):
+        if adaptive:
+            brightness = bands["red"] + bands["green"] + bands["blue"]
+            difference = (
+                abs(bands["red"] * target_brightness - brightness * target[0])
+                + abs(bands["green"] * target_brightness - brightness * target[1])
+                + abs(bands["blue"] * target_brightness - brightness * target[2])
+            )
+            return (brightness >= minimum_brightness) * (difference <= brightness * (tolerance * target_brightness))
         red = bands["red"] - target[0]
         green = bands["green"] - target[1]
         blue = bands["blue"] - target[2]

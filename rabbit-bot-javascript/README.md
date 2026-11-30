@@ -53,12 +53,28 @@ On macOS, `await rabbit.window_find('', '', 'com.apple.TextEdit')` finds a TextE
 
 `press()` handles named keys, printable symbols, and chords. `Primary` means Control on Windows and Command on macOS. Unicode text belongs in `input()`; raw OS keycodes remain an explicit advanced option.
 
-Normalized logical coordinates are the default; `coordinate_mode('native')` selects native pixels. This version supports the primary display only. Global hotkeys, cursor hashes, and PID window selectors are unsupported.
+`findcolor(rgb, x, y, width, height, tolerance, adaptive = false)` returns the match nearest the search area's center, or `[-1, -1]`. Set `adaptive` to `true` for brightness-normalized RGB matching with one non-black reference color and a dark-pixel cutoff derived from the search area. Tolerance ranges from 0 to 1.
+
+Normalized logical coordinates are the default; `coordinate_mode('native')` selects native pixels. This version supports the primary display only. Global hotkeys, Windows cursor hashes, and PID window selectors are unsupported.
+
+## Cursor Information
+
+| Async method | Windows | macOS |
+| --- | --- | --- |
+| `mouse_get_cursor_id()` | OS cursor resource ID; custom cursors may have none | Unsupported |
+| `mouse_get_cursor_hash()` | Not implemented | Unsigned 32-bit cursor-image fingerprint |
+| `mouse_get_cursor()` | Alias for `mouse_get_cursor_id()` | Unsupported; does not fall back to hashing |
+
+Use `capability('cursor_id')` and `capability('cursor_hash')` to select the implemented operation. IDs and hashes are not interchangeable. A missing resource ID or cursor image rejects with `error.code === 'unsupported'`; zero is a valid hash.
+
+macOS hashing uses the public [NSCursor.currentSystem](https://developer.apple.com/documentation/appkit/nscursor/currentsystem) API (`currentSystemCursor` in Objective-C), introduced in macOS 10.6 and deprecated in macOS 27.0, not marked unavailable. It reads the system cursor, not just Rabbit's own cursor. Cursors drawn inside an application's rendered content are not exposed by this API.
+
+The format matches Python: CRC-32 over little-endian pixel width/height (`uint32` each), hotspot x/y in points (`float64` each), then sRGB premultiplied RGBA8 pixels in CoreGraphics bitmap order. Hashing is independent of `coordinate_mode()`. Record new values when the cursor appearance changes, including resolution, theme, or animation; old Rabbit values are not compatible. A hash is not a collision-free identity.
 
 ## Native Boundaries
 
 Windows uses Win32 APIs with explicit Win64 structure buffers. macOS uses public C APIs and Cocoa structure-return handling through `NSInvocation`; geometry arguments use the checked arm64 homogeneous floating-point aggregate ABI. No foreign-thread callbacks enter JavaScript.
 
-macOS capture uses the legacy synchronous CoreGraphics entry point. Its availability must be verified on the target OS; failures are explicit, with no external screenshot command or substitute dependency. Permissions are never requested automatically.
+macOS capture uses the legacy synchronous CoreGraphics entry point. Its availability must be verified on the target OS; failures are explicit, with no external screenshot command or substitute dependency.
 
 Native calls are synchronous inside the async controller and can temporarily block the event loop. Use a worker or child process when the host must remain responsive during a native call. Pause/cancel take effect at checkpoints; they do not roll back completed actions.

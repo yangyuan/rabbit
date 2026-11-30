@@ -2,11 +2,12 @@ import asyncio
 import json
 from pathlib import Path
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, call
+import zlib
 
 import rabbit
 from rabbit._contracts import Frame, Screen, key_chord
-from rabbit.backends.darwin import Backend as MacBackend
+from rabbit.backends.darwin import Backend as MacBackend, Point
 from rabbit.backends.win32 import Backend as WinBackend
 
 
@@ -128,6 +129,78 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.backend.pointer, (3, 2))
         self.assertEqual(await self.bot.position(), (6, 4))
 
+    async def test_adaptive_color_matching_uses_one_capture_and_reference(self):
+        self.backend.screen = lambda: Screen(5, 5, 5, 5)
+        for sample in FIXTURE["lighting_samples"]:
+            with self.subTest(sample=sample["name"]):
+                pixels = bytearray([16, 32, 48, 255] * 25)
+                pixels[48:51] = bytes(sample["rgb"])
+                self.backend.capture = Mock(return_value=Frame(5, 5, bytes(pixels)))
+                expected = (2, 2) if sample["match"] else (-1, -1)
+                self.assertEqual(await self.bot.findcolor(0x902020, 0, 0, 5, 5, 0.3, adaptive=True), expected)
+                self.backend.capture.assert_called_once_with()
+
+    async def test_adaptive_color_mode_keeps_legacy_behavior_as_default(self):
+        self.backend.screen = lambda: Screen(1, 1, 1, 1)
+        self.backend.capture = Mock(return_value=Frame(1, 1, bytes([36, 8, 8, 255])))
+        self.assertEqual(await self.bot.findcolor(0x902020, 0, 0, 1, 1, 0.3), (-1, -1))
+        self.assertEqual(await self.bot.findcolor(0x902020, 0, 0, 1, 1, 0, adaptive=True), (0, 0))
+
+    async def test_adaptive_color_combines_float_masks(self):
+        self.backend.screen = lambda: Screen(3, 3, 3, 3)
+        pixels = bytearray([200, 200, 200, 255] * 9)
+        pixels[0:3] = bytes([144, 32, 32])
+        pixels[16:19] = bytes([36, 8, 8])
+        self.backend.capture = Mock(return_value=Frame(3, 3, bytes(pixels)))
+        self.assertEqual(await self.bot.findcolor(0x902020, 0, 0, 3, 3, 0.3, adaptive=True), (1, 1))
+
+        pixels[16:19] = bytes([18, 4, 4])
+        self.backend.capture.return_value = Frame(3, 3, bytes(pixels))
+        self.assertEqual(await self.bot.findcolor(0x902020, 0, 0, 3, 3, 0.3, adaptive=True), (0, 0))
+
+    async def test_adaptive_color_matching_has_no_target_size_requirement(self):
+        self.backend.screen = lambda: Screen(7, 7, 7, 7)
+        for extent in (1, 3, 5):
+            with self.subTest(extent=extent):
+                pixels = bytearray([16, 32, 48, 255] * 49)
+                start = 3 - extent // 2
+                for row in range(start, start + extent):
+                    for column in range(start, start + extent):
+                        offset = (row * 7 + column) * 4
+                        pixels[offset:offset + 3] = bytes([36, 8, 8])
+                self.backend.capture = Mock(return_value=Frame(7, 7, bytes(pixels)))
+                self.assertEqual(await self.bot.findcolor(0x902020, 0, 0, 7, 7, 0.3, adaptive=True), (3, 3))
+
+    async def test_adaptive_color_statistics_are_limited_to_the_search_region(self):
+        self.backend.screen = lambda: Screen(7, 7, 7, 7)
+        pixels = bytearray([255, 255, 255, 255] * 49)
+        for row in range(2, 5):
+            for column in range(2, 5):
+                offset = (row * 7 + column) * 4
+                pixels[offset:offset + 3] = bytes([1, 2, 3])
+        pixels[96:99] = bytes([18, 4, 4])
+        self.backend.capture = Mock(return_value=Frame(7, 7, bytes(pixels)))
+        self.assertEqual(await self.bot.findcolor(0x902020, 2, 2, 3, 3, 0.3, adaptive=True), (3, 3))
+
+    async def test_adaptive_color_prefers_nearest_center_and_respects_bounds(self):
+        self.backend.screen = lambda: Screen(7, 7, 7, 7)
+        pixels = bytearray([16, 32, 48, 255] * 49)
+        for row, column, color in ((0, 0, [144, 32, 32]), (1, 1, [144, 32, 32]), (4, 4, [36, 8, 8])):
+            offset = (row * 7 + column) * 4
+            pixels[offset:offset + 3] = bytes(color)
+        self.backend.capture = Mock(return_value=Frame(7, 7, bytes(pixels)))
+        self.assertEqual(await self.bot.findcolor(0x902020, 1, 1, 5, 5, 0.3, adaptive=True), (4, 4))
+        self.assertEqual(await self.bot.findcolor(0x902020, 5, 5, 2, 2, 0.3, adaptive=True), (-1, -1))
+
+    async def test_adaptive_color_validation_happens_before_capture(self):
+        self.backend.capture = Mock()
+        for adaptive in (None, 1, "true"):
+            with self.error("invalid_argument"):
+                await self.bot.findcolor(0x902020, 0, 0, 4, 4, 0.3, adaptive)
+        with self.error("invalid_argument"):
+            await self.bot.findcolor(0, 0, 0, 4, 4, 0.3, adaptive=True)
+        self.backend.capture.assert_not_called()
+
     async def test_windows_and_reset(self):
         reference = await self.bot.window_focused()
         self.assertEqual(await self.bot.window_rect(reference), tuple(FIXTURE["window_rect"]))
@@ -223,6 +296,122 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         await self.bot.sleep(0)
 
 
+    async def test_cursor_ids_alias_and_macos_hashes(self):
+        self.backend.cursor_hash = Mock(return_value=0x89abcdef)
+        self.assertTrue(self.bot.capability("cursor_id"))
+        self.assertFalse(self.bot.capability("cursor_hash"))
+        self.assertEqual(await self.bot.mouse_get_cursor_id(), 42)
+        self.assertEqual(await self.bot.mouse_get_cursor(), 42)
+
+        bot = rabbit.Rabbit(backend=self.backend, platform="darwin")
+        self.assertFalse(bot.capability("cursor_id"))
+        self.assertTrue(bot.capability("cursor_hash"))
+        self.assertEqual(await bot.mouse_get_cursor_hash(), 0x89abcdef)
+        bot.coordinate_mode("native")
+        self.assertEqual(await bot.mouse_get_cursor_hash(), 0x89abcdef)
+        for method in (bot.mouse_get_cursor_id, bot.mouse_get_cursor):
+            with self.error("unsupported"):
+                await method()
+
+        bot.cancel()
+        with self.error("cancelled"):
+            await bot.mouse_get_cursor_hash()
+        self.assertEqual(self.backend.cursor_hash.call_count, 2)
+
+
+class MacCursorHashTests(unittest.TestCase):
+    def setUp(self):
+        self.pixels = bytes.fromhex("ff0000ff00800080")
+        self.backend = MacBackend.__new__(MacBackend)
+        self.backend.pool_push = Mock(return_value=101)
+        self.backend.pool_pop = Mock()
+        self.backend.objc_class = Mock(return_value=102)
+        self.backend.objc_selector = lambda name: name
+        self.backend.objc_responds = Mock(return_value=True)
+        self.backend.objc_message = Mock(side_effect=lambda receiver, selector: {
+            (102, b"currentSystemCursor"): 103, (103, b"image"): 104,
+        }[receiver, selector])
+        self.backend.objc_point = Mock(return_value=Point(1.25, 0.5))
+        self.backend.objc_image = Mock(return_value=105)
+        self.backend.image_width = Mock(return_value=2)
+        self.backend.image_height = Mock(return_value=1)
+        self.backend.srgb = 106
+        self.backend.color_space = Mock(return_value=107)
+        self.backend.release = Mock()
+
+        def bitmap(pixels, *arguments):
+            self.buffer = pixels
+            return 108
+
+        def draw(context, bounds, image):
+            self.buffer.raw = self.pixels
+
+        self.backend.bitmap_context = Mock(side_effect=bitmap)
+        self.backend.draw_image = Mock(side_effect=draw)
+
+    def test_hash_format_and_native_lifetimes(self):
+        header = bytes.fromhex("02000000 01000000 000000000000f43f 000000000000e03f")
+        self.assertEqual(self.backend.cursor_hash(), zlib.crc32(header + self.pixels))
+        self.backend.objc_class.assert_called_once_with(b"NSCursor")
+        self.backend.objc_responds.assert_called_once_with(102, b"respondsToSelector:", b"currentSystemCursor")
+        self.backend.objc_image.assert_called_once_with(104, b"CGImageForProposedRect:context:hints:", None, None, None)
+        self.assertEqual(self.backend.bitmap_context.call_args.args[1:], (2, 1, 8, 8, 107, 0x4001))
+        self.assertEqual(self.backend.release.call_args_list, [call(108), call(107)])
+        self.backend.pool_pop.assert_called_once_with(101)
+
+    def test_hash_depends_on_pixels_and_hotspot_not_native_pointer(self):
+        original = self.backend.cursor_hash()
+        self.backend.objc_image.return_value = 205
+        self.assertEqual(self.backend.cursor_hash(), original)
+        self.pixels = bytes.fromhex("fe0000ff00800080")
+        self.assertNotEqual(self.backend.cursor_hash(), original)
+        self.pixels = bytes.fromhex("ff0000ff00800080")
+        self.backend.objc_point.return_value = Point(1.5, 0.5)
+        self.assertNotEqual(self.backend.cursor_hash(), original)
+
+    def test_missing_api_or_cursor_is_explicitly_unsupported(self):
+        for selector in (b"respondsToSelector:", b"currentSystemCursor", b"image", b"CGImageForProposedRect:context:hints:"):
+            with self.subTest(selector=selector):
+                self.setUp()
+                if selector == b"respondsToSelector:":
+                    self.backend.objc_responds.return_value = False
+                elif selector == b"CGImageForProposedRect:context:hints:":
+                    self.backend.objc_image.return_value = None
+                else:
+                    message = self.backend.objc_message.side_effect
+                    self.backend.objc_message.side_effect = lambda receiver, name: None if name == selector else message(receiver, name)
+                with self.assertRaisesRegex(rabbit.RabbitError, "unsupported"):
+                    self.backend.cursor_hash()
+                self.backend.bitmap_context.assert_not_called()
+                self.backend.pool_pop.assert_called_once_with(101)
+
+    def test_invalid_image_size_is_rejected_before_allocation(self):
+        for width in (0, 4097):
+            with self.subTest(width=width):
+                self.backend.image_width.return_value = width
+                with self.assertRaisesRegex(rabbit.RabbitError, "unsupported"):
+                    self.backend.cursor_hash()
+        self.backend.bitmap_context.assert_not_called()
+        self.assertEqual(self.backend.pool_pop.call_count, 2)
+
+    def test_conversion_failures_release_owned_objects(self):
+        for failed_method, expected_releases in (("color_space", []), ("bitmap_context", [call(107)])):
+            with self.subTest(failed_method=failed_method):
+                self.setUp()
+                setattr(self.backend, failed_method, Mock(return_value=None))
+                with self.assertRaisesRegex(rabbit.RabbitError, "platform_error"):
+                    self.backend.cursor_hash()
+                self.assertEqual(self.backend.release.call_args_list, expected_releases)
+                self.backend.pool_pop.assert_called_once_with(101)
+
+        self.setUp()
+        self.backend.draw_image.side_effect = RuntimeError("drawing failed")
+        with self.assertRaisesRegex(RuntimeError, "drawing failed"):
+            self.backend.cursor_hash()
+        self.assertEqual(self.backend.release.call_args_list, [call(108), call(107)])
+        self.backend.pool_pop.assert_called_once_with(101)
+
+
 class MacInputPermissionTests(unittest.TestCase):
     def test_denied_preflight_warns_once_and_attempts_input(self):
         backend = MacBackend.__new__(MacBackend)
@@ -251,10 +440,43 @@ class MacInputPermissionTests(unittest.TestCase):
         backend._tap.assert_called_once_with(12)
 
 
+class MacCapturePermissionTests(unittest.TestCase):
+    def setUp(self):
+        self.backend = MacBackend.__new__(MacBackend)
+        self.backend.input_access = Mock(return_value=False)
+        self.backend.capture_access = Mock(return_value=False)
+        self.backend.ax_access = Mock(return_value=False)
+        self.backend.main_display = Mock(return_value=1)
+        self.backend.capture_display = Mock(return_value=100)
+        self.backend.image_width = Mock(return_value=2)
+        self.backend.image_height = Mock(return_value=1)
+        self.backend.srgb = 101
+        self.backend.color_space = Mock(return_value=102)
+        self.backend.bitmap_context = Mock(return_value=103)
+        self.backend.draw_image = Mock()
+        self.backend.release = Mock()
+
+    def test_denied_preflight_does_not_block_capture(self):
+        self.assertEqual(self.backend.permissions(), (False, False, False))
+        frame = self.backend.capture()
+        self.assertEqual((frame.width, frame.height, frame.rgba), (2, 1, bytes(8)))
+        self.backend.capture_display.assert_called_once_with(1)
+        self.backend.capture_access.assert_called_once_with()
+        self.assertEqual(self.backend.release.call_args_list, [call(103), call(102), call(100)])
+
+    def test_capture_failure_is_reported_after_the_native_attempt(self):
+        self.backend.capture_display.return_value = None
+        with self.assertRaisesRegex(rabbit.RabbitError, "platform_error: CoreGraphics capture returned no image"):
+            self.backend.capture()
+        self.backend.capture_display.assert_called_once_with(1)
+        self.backend.capture_access.assert_not_called()
+        self.backend.bitmap_context.assert_not_called()
+
+
 class MacFocusedWindowTests(unittest.TestCase):
     def backend(self, process=123, window=200):
         backend = MacBackend.__new__(MacBackend)
-        backend._require_ax = Mock()
+        backend.ax_access = Mock(return_value=False)
         backend._frontmost_pid = Mock(return_value=process)
         backend.ax_application = Mock(return_value=100)
         backend.ax_timeout = Mock(return_value=0)
@@ -269,6 +491,7 @@ class MacFocusedWindowTests(unittest.TestCase):
         self.assertEqual(window.pointer, 200)
         backend.ax_application.assert_called_once_with(123)
         backend._attribute.assert_called_once_with(100, "AXFocusedWindow")
+        backend.ax_access.assert_not_called()
         self.assertEqual(backend.ax_timeout.call_args_list[0].args, (100, 5.0))
         backend.release.assert_called_once_with(100)
         window._finalizer()
@@ -286,6 +509,16 @@ class MacFocusedWindowTests(unittest.TestCase):
 
         self.assertIsNone(backend.focused_window())
         backend.release.assert_called_once_with(100)
+
+    def test_native_permission_errors_are_not_suppressed(self):
+        backend = self.backend()
+        backend._attribute.side_effect = rabbit.RabbitError("permission_denied", "AX read denied")
+        with self.assertRaisesRegex(rabbit.RabbitError, "permission_denied: AX read denied"):
+            backend.focused_window()
+        with self.assertRaisesRegex(rabbit.RabbitError, "permission_denied: AX read denied"):
+            backend.window_rect(Mock(pointer=200))
+        self.assertEqual(backend._attribute.call_args_list, [call(100, "AXFocusedWindow"), call(200, "AXPosition")])
+        backend.ax_access.assert_not_called()
 
 
 class WindowsEnumerationTests(unittest.TestCase):
@@ -324,6 +557,18 @@ class WindowsEnumerationTests(unittest.TestCase):
 
 
 class MacWindowEnumerationTests(unittest.TestCase):
+    def test_denied_preflight_does_not_block_or_reject_empty_enumeration(self):
+        backend = MacBackend.__new__(MacBackend)
+        backend.ax_access = Mock(return_value=False)
+        backend.window_info = Mock(return_value=100)
+        backend.array_count = Mock(return_value=0)
+        backend.release = Mock()
+        self.assertEqual(backend.list_windows(), [])
+        self.assertIsNone(backend.find_window("missing", ""))
+        self.assertEqual(backend.window_info.call_count, 2)
+        self.assertEqual(backend.release.call_args_list, [call(100), call(100)])
+        backend.ax_access.assert_not_called()
+
     def backend(self):
         backend = MacBackend.__new__(MacBackend)
         backend.closed = False

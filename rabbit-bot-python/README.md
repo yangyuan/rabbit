@@ -34,7 +34,7 @@ Desktop operations and `sleep()` are async. `log()`, `capability()`, `coordinate
 - `input(text)` inserts Unicode text. `keyboard_press_native(code)` accepts OS keycodes; `keyboard_press_vkey(code)` is Windows-only.
 - `moveto(x, y)`, `position()`, `click(button="left")`, `doubleclick()`, `rightclick()`, and `scroll(vertical, horizontal=0)` provide pointer actions.
 - `screen()` returns logical width/height and pixel width/height. `dimensions()` uses the current mode. `screenshot()` returns width, height, and RGBA bytes.
-- `findcolor(rgb, x, y, width, height, tolerance)` returns the match closest to the search region's center, or `(-1, -1)`. Tolerance ranges from 0 to 1.
+- `findcolor(rgb, x, y, width, height, tolerance, adaptive=False)` returns the match closest to the search region's center, or `(-1, -1)`. Tolerance ranges from 0 to 1. `adaptive=True` compares brightness-normalized RGB ratios using one non-black reference color and filters dark pixels relative to the search area's brightness.
 - `window_list()` returns `{"id": reference, "title": text, "pid": process_id, "bundle_id": identifier}` records for top-level application windows exposed by the OS. `bundle_id` is the macOS application identifier, or `None` when unavailable or on Windows. Untitled or unavailable titles are empty strings. On macOS, applications without accessible windows are omitted.
 - `window_find(title="", class_name="", bundle_id="")` matches the supplied selectors exactly and returns the first match, or zero. At least one selector is required. `class_name` is Windows-only; `bundle_id` is macOS-only. `window_focused()` gets the focused window, `window_rect(reference)` returns `(x, y, width, height)`, and `window_release(reference)` releases the reference.
 - `permissions()` reports input, capture, and Accessibility preflight status without requesting access. `RabbitError.code` identifies failures.
@@ -53,9 +53,23 @@ On macOS, `await rabbit.window_find(bundle_id="com.apple.TextEdit")` finds a win
 
 Listing is not restricted to the primary display. Geometry remains subject to the platform limits below. Listed references stay valid until released, reset, or the target window closes.
 
+## Cursor Information
+
+| Async method | Windows | macOS |
+| --- | --- | --- |
+| `mouse_get_cursor_id()` | OS cursor resource ID; custom cursors may have none | Unsupported |
+| `mouse_get_cursor_hash()` | Not implemented | Unsigned 32-bit cursor-image fingerprint |
+| `mouse_get_cursor()` | Alias for `mouse_get_cursor_id()` | Unsupported; does not fall back to hashing |
+
+Use `capability("cursor_id")` and `capability("cursor_hash")` to select the implemented operation. IDs and hashes are different identifiers and must not be compared interchangeably. A missing resource ID or cursor image raises `RabbitError` with code `unsupported`; zero is a valid hash.
+
+macOS hashing uses the public [NSCursor.currentSystem](https://developer.apple.com/documentation/appkit/nscursor/currentsystem) API (`currentSystemCursor` in Objective-C), introduced in macOS 10.6 and deprecated in macOS 27.0, not marked unavailable. It reads the system cursor, not just Rabbit's own cursor. Cursors drawn inside an application's rendered content are not exposed by this API.
+
+Both bindings compute CRC-32 over little-endian pixel width/height (`uint32` each), hotspot x/y in points (`float64` each), then sRGB premultiplied RGBA8 pixels in CoreGraphics bitmap order. Hashing is independent of `coordinate_mode()`. Record new values when the cursor appearance changes, including resolution, theme, or animation; old Rabbit values are not compatible. A hash is not a collision-free identity.
+
 ## Limits
 
-This version supports the primary display. Multi-monitor coordinate mapping, PID window selectors, cursor hashes, and global-hotkey registration are not implemented. Capability queries report these limitations.
+This version supports the primary display. Multi-monitor coordinate mapping, PID window selectors, Windows cursor hashes, and global-hotkey registration are not implemented. Capability queries report these limitations.
 
 Pause and cancellation are cooperative. Native calls cannot be interrupted safely; cancelling a task waits for its in-flight native work before another action can start. Reset requires an idle context and releases window references.
 

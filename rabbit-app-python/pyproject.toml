@@ -5,13 +5,16 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "rabbit-app"
 version = "0.2.0"
-description = "Python application scaffold for Rabbit desktop automation"
+description = "Python script editor and desktop automation application"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Yuan Yang" }]
 dependencies = ["rabbit-bot>=0.2,<0.3", "flut>=0.0.9"]
+
+[project.scripts]
+rabbit-app = "rabbit_app.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

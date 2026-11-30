@@ -7,5 +7,15 @@
   "window_rect": [1, 1, 2, 2],
   "text": "A\u4f60\ud83d\ude00",
   "portable_keys": ["F12", "}", "Primary+A", "Ctrl++"],
-  "unsupported_capabilities": ["global_hotkeys", "multi_monitor", "cursor_hash"]
+  "unsupported_capabilities": ["global_hotkeys", "multi_monitor"],
+  "lighting_samples": [
+    {"name": "reference", "rgb": [144, 32, 32], "match": true},
+    {"name": "dim", "rgb": [36, 8, 8], "match": true},
+    {"name": "bright", "rgb": [252, 56, 56], "match": true},
+    {"name": "warm tint", "rgb": [72, 24, 12], "match": true},
+    {"name": "cool tint", "rgb": [72, 12, 24], "match": true},
+    {"name": "blue water", "rgb": [12, 24, 48], "match": false},
+    {"name": "neutral", "rgb": [80, 80, 80], "match": false},
+    {"name": "dark noise", "rgb": [3, 1, 1], "match": false}
+  ]
 }
