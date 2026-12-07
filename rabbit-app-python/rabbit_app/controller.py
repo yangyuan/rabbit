@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .execution import ScriptRunner
+from .sounds import ActionSounds
 from .workspace import Workspace, discover_workspace
 
 
@@ -31,7 +32,7 @@ class Document:
 
 
 class AppController:
-    def __init__(self):
+    def __init__(self, sounds=None):
         self.workspace = None
         self._scripts = []
         self.documents = {}
@@ -39,7 +40,10 @@ class AppController:
         self.settings = {"python": "", "hotkeys": dict(DEFAULT_HOTKEYS)}
         self.notice = ""
         self._listeners = set()
-        self.runner = ScriptRunner(self.notify)
+        self.closing = False
+        self.sounds = sounds if sounds is not None else ActionSounds()
+        self._run_started = False
+        self.runner = ScriptRunner(self._runner_changed)
 
     def add_listener(self, listener):
         self._listeners.add(listener)
@@ -50,6 +54,28 @@ class AppController:
     def notify(self):
         for listener in tuple(self._listeners):
             listener()
+
+    def _runner_changed(self):
+        state = self.runner.state
+        if not self.closing:
+            if state == "starting":
+                self._run_started = False
+            elif state in ("running", "paused") and not self._run_started:
+                self._run_started = True
+                self.sounds.play("start")
+            elif state in ("stopped", "completed", "failed") and self._run_started:
+                self._run_started = False
+                self.sounds.play("stop")
+        self.notify()
+
+    def begin_close(self):
+        if self.closing:
+            return
+        self.closing = True
+        try:
+            self.notify()
+        finally:
+            self._listeners.clear()
 
     @property
     def current(self) -> Document | None:
@@ -168,20 +194,27 @@ class AppController:
         self.notify()
 
     async def start(self):
-        if self.runner.active:
+        if self.closing or self.runner.active:
             return
         if self.current is None or self.workspace is None:
             raise ValueError("Select a script first")
         await self.runner.start(self.workspace.scripts / self.current.name, self.current.text, self.settings)
 
     async def toggle_pause(self):
+        if self.closing:
+            return
         if self.runner.state == "paused":
             await self.runner.resume()
         elif self.runner.state == "running":
             await self.runner.pause()
 
     async def stop(self):
-        await self.runner.stop()
+        if not self.closing:
+            await self.runner.stop()
 
     async def close(self):
-        await self.runner.close()
+        self.begin_close()
+        try:
+            await self.runner.close()
+        finally:
+            await self.sounds.close()

@@ -250,6 +250,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_cursor_watcher_recovers_from_an_unavailable_position(self):
         inspection = Inspection.__new__(Inspection)
         inspection._watchers = set()
+        inspection.closed = False
         inspection.cursor = AsyncMock(side_effect=[None, {"x": 1, "y": 2}])
         stopped = asyncio.Event()
         received = []
@@ -334,7 +335,7 @@ class UIHandlerTests(unittest.IsolatedAsyncioTestCase):
         for alive in (True, False):
             with self.subTest(alive=alive):
                 binding = SimpleNamespace(addPostFrameCallback=Mock())
-                state = SimpleNamespace(refresh=AsyncMock())
+                state = SimpleNamespace(refresh=AsyncMock(), widget=SimpleNamespace(inspection=SimpleNamespace(closed=False)))
                 with patch("rabbit_app.ui.tools.SchedulerBinding", SimpleNamespace(instance=binding)):
                     WindowsDialogState.initState(state)
                 await asyncio.sleep(0)
@@ -352,7 +353,7 @@ class UIHandlerTests(unittest.IsolatedAsyncioTestCase):
         for alive in (True, False):
             with self.subTest(alive=alive):
                 binding = SimpleNamespace(addPostFrameCallback=Mock())
-                inspection = SimpleNamespace(watch_cursor=AsyncMock())
+                inspection = SimpleNamespace(watch_cursor=AsyncMock(), closed=False)
                 state = SimpleNamespace(widget=SimpleNamespace(inspection=inspection), update=Mock())
                 with (
                     patch("rabbit_app.ui.tools.SchedulerBinding", SimpleNamespace(instance=binding)),

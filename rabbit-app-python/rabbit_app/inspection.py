@@ -8,6 +8,7 @@ class Inspection:
         self.windows_bot = Rabbit()
         self.cursor_bot = Rabbit()
         self._watchers = set()
+        self.closed = False
 
     async def windows(self) -> list[dict]:
         windows = await self.windows_bot.window_list()
@@ -42,6 +43,8 @@ class Inspection:
             "statement": f"rabbit.coordinate_mode({mode!r})\nawait rabbit.moveto({x:g}, {y:g})"}
 
     async def watch_cursor(self, callback, stopped: asyncio.Event, mode):
+        if self.closed:
+            return
         self._watchers.add(stopped)
         try:
             while not stopped.is_set():
@@ -60,5 +63,6 @@ class Inspection:
             self._watchers.discard(stopped)
 
     def close(self):
+        self.closed = True
         for stopped in tuple(self._watchers):
             stopped.set()

@@ -35,6 +35,7 @@ class RabbitAppState(State[RabbitApp]):
         self.controller.add_listener(self.changed)
         self.alive = True
         self.update_pending = False
+        self._update_timer = None
         self.editors = {}
         self.editor_focus = FocusNode(onKeyEvent=self.on_key)
         self.find_field = TextEditingController()
@@ -48,9 +49,17 @@ class RabbitAppState(State[RabbitApp]):
         self._updating = False
         self.widget.hotkeys.on_action = self.hotkey
 
-    def dispose(self):
+    def stop_updates(self):
         self.alive = False
+        if self._update_timer is not None:
+            self._update_timer.cancel()
+            self._update_timer = None
+        self.update_pending = False
         self.controller.remove_listener(self.changed)
+        self.widget.hotkeys.on_action = lambda action: None
+
+    def dispose(self):
+        self.stop_updates()
         for editor in self.editors.values():
             editor.dispose()
         self.find_field.dispose()
@@ -59,16 +68,20 @@ class RabbitAppState(State[RabbitApp]):
         self.editor_focus.dispose()
 
     def changed(self):
+        if self.controller.closing:
+            self.stop_updates()
+            return
         if not self.alive or self.update_pending:
             return
         self.update_pending = True
 
         def update():
             self.update_pending = False
-            if self.alive:
+            self._update_timer = None
+            if self.alive and not self.controller.closing:
                 self.setState(lambda: None)
 
-        asyncio.get_running_loop().call_later(0.03, update)
+        self._update_timer = asyncio.get_running_loop().call_later(0.03, update)
 
     async def run(self, operation):
         if not self.alive:
@@ -95,6 +108,8 @@ class RabbitAppState(State[RabbitApp]):
             await self.configure_hotkeys()
 
     async def configure_hotkeys(self):
+        if not self.alive:
+            return
         try:
             await self.widget.hotkeys.configure(self.controller.settings["hotkeys"])
             self.controller.notice = self.widget.hotkeys.error
@@ -171,7 +186,6 @@ class RabbitAppState(State[RabbitApp]):
             await self.configure_hotkeys()
 
     async def exit(self):
-        self.controller.save_all()
         await self.widget.on_exit()
 
     def editor(self):

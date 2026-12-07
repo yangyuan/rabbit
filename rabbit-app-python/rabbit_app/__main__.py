@@ -1,5 +1,4 @@
 import asyncio
-import os
 
 
 async def run():
@@ -13,35 +12,52 @@ async def run():
     controller = AppController()
     hotkeys = Hotkeys(lambda action: None)
     inspection = Inspection()
-    closed = False
+    close_task = None
+    app_task = None
+    exit_requested = False
 
-    async def cleanup():
-        nonlocal closed
-        if closed:
-            return
-        closed = True
-        inspection.close()
+    async def close():
         try:
-            await hotkeys.close()
+            controller.save_all()
         finally:
-            await controller.close()
+            inspection.close()
+            try:
+                await hotkeys.close()
+            finally:
+                await controller.close()
 
     async def close_requested():
-        controller.save_all()
-        await cleanup()
+        nonlocal close_task
+        if close_task is None:
+            # Flut awaits on_close before engine teardown. Stop callbacks first:
+            # saving and stopping services can both notify the UI again.
+            controller.begin_close()
+            close_task = asyncio.create_task(close())
+        await asyncio.shield(close_task)
 
     async def exit_app():
-        await cleanup()
-        asyncio.get_running_loop().call_soon(lambda: os._exit(0))
+        nonlocal exit_requested
+        try:
+            await close_requested()
+        finally:
+            exit_requested = True
+            if app_task is not None:
+                # Let run_app_async's finally shut down Flut; do not terminate
+                # the process before Python/native cleanup can run.
+                app_task.cancel()
 
     try:
-        await run_app_async(
+        app_task = asyncio.create_task(run_app_async(
             RabbitApp(controller, hotkeys, inspection, exit_app),
             title="Rabbit", width=1100, height=760, app_id="com.yangyuan.rabbit",
             on_close=close_requested,
-        )
+        ))
+        await app_task
+    except asyncio.CancelledError:
+        if not exit_requested:
+            raise
     finally:
-        await cleanup()
+        await close_requested()
 
 
 def main():

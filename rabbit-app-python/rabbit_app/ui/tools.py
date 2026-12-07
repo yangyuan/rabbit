@@ -178,7 +178,7 @@ class WindowsDialogState(State[WindowsDialog]):
         loop = asyncio.get_running_loop()
 
         def load(timestamp):
-            if self.alive and not loop.is_closed():
+            if self.alive and not self.widget.inspection.closed and not loop.is_closed():
                 loop.create_task(self.refresh())
 
         SchedulerBinding.instance.addPostFrameCallback(load)
@@ -187,18 +187,18 @@ class WindowsDialogState(State[WindowsDialog]):
         self.alive = False
 
     async def refresh(self):
-        if not self.alive or self.loading:
+        if not self.alive or self.widget.inspection.closed or self.loading:
             return
         self.setState(lambda: setattr(self, "loading", True))
         try:
             windows = await self.widget.inspection.windows()
-            if self.alive:
+            if self.alive and not self.widget.inspection.closed:
                 self.windows, self.error = windows, ""
         except Exception as error:
-            if self.alive:
+            if self.alive and not self.widget.inspection.closed:
                 self.error = str(error)
         finally:
-            if self.alive:
+            if self.alive and not self.widget.inspection.closed:
                 self.setState(lambda: setattr(self, "loading", False))
 
     def build(self, context):
@@ -255,7 +255,7 @@ class CursorDialogState(State[CursorDialog]):
         loop = asyncio.get_running_loop()
 
         def load(timestamp):
-            if self.alive and not loop.is_closed():
+            if self.alive and not self.widget.inspection.closed and not loop.is_closed():
                 loop.create_task(self.widget.inspection.watch_cursor(self.update, self.stopped, lambda: self.mode))
 
         SchedulerBinding.instance.addPostFrameCallback(load)
@@ -266,6 +266,8 @@ class CursorDialogState(State[CursorDialog]):
         self.cursor_log.dispose()
 
     def update(self, data, error):
+        if self.stopped.is_set():
+            return
         if data is not None and data["mode"] != self.mode:
             return
         if self.alive and not self.frozen:
