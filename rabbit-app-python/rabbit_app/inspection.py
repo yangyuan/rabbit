@@ -1,6 +1,6 @@
 import asyncio
 
-from rabbit import Rabbit, RabbitError
+from rabbit import Rabbit
 
 
 class Inspection:
@@ -26,23 +26,18 @@ class Inspection:
             return f"await rabbit.window_find({title!r}, bundle_id={bundle!r})"
         return f"await rabbit.window_find({title!r})" if title else ""
 
-    async def cursor(self, mode="normalized") -> dict:
+    async def cursor(self, mode="normalized") -> dict | None:
         self.cursor_bot.coordinate_mode(mode)
-        x, y = await self.cursor_bot.position()
+        position = await self.cursor_bot.position()
+        if position is None:
+            return None
+        x, y = position
         identifier = None
         cursor_hash = None
         if self.cursor_bot.capability("cursor_id"):
-            try:
-                identifier = await self.cursor_bot.mouse_get_cursor_id()
-            except RabbitError as error:
-                if error.code != "unsupported":
-                    raise
+            identifier = await self.cursor_bot.mouse_get_cursor_id()
         if self.cursor_bot.capability("cursor_hash"):
-            try:
-                cursor_hash = await self.cursor_bot.mouse_get_cursor_hash()
-            except RabbitError as error:
-                if error.code != "unsupported":
-                    raise
+            cursor_hash = await self.cursor_bot.mouse_get_cursor_hash()
         return {"x": x, "y": y, "cursor_id": identifier, "cursor_hash": cursor_hash, "mode": mode,
             "statement": f"rabbit.coordinate_mode({mode!r})\nawait rabbit.moveto({x:g}, {y:g})"}
 
@@ -53,7 +48,7 @@ class Inspection:
                 try:
                     result = await self.cursor(mode())
                     if not stopped.is_set():
-                        callback(result, "")
+                        callback(result, "" if result is not None else "Cursor position is temporarily unavailable")
                 except Exception as error:
                     if not stopped.is_set():
                         callback(None, str(error))

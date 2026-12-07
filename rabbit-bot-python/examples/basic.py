@@ -25,7 +25,11 @@ async def main() -> None:
         return
 
     try:
-        left, top, width, height = await rabbit.window_rect(window)
+        bounds = await rabbit.window_rect(window)
+        if bounds is None:
+            print("Window geometry is unavailable; skipping mouse actions.")
+            return
+        left, top, width, height = bounds
         await rabbit.moveto(left + width / 2, top + height / 2)
         await rabbit.doubleclick()
         await rabbit.input("Mouse and keyboard automation.")

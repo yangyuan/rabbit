@@ -11,6 +11,7 @@ module.exports = {
   Rabbit, RabbitError, __version__: '0.2.0',
   log: instance.log.bind(instance),
   sleep: instance.sleep.bind(instance),
+  keep_awake: instance.keep_awake.bind(instance),
   press: instance.press.bind(instance),
   input: instance.input.bind(instance),
   moveto: instance.moveto.bind(instance),

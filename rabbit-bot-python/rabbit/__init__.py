@@ -6,6 +6,7 @@ __version__ = "0.2.0"
 _default = Rabbit()
 log = _default.log
 sleep = _default.sleep
+keep_awake = _default.keep_awake
 press = _default.press
 input = _default.input
 moveto = _default.moveto

@@ -9,6 +9,7 @@ import weakref
 import zlib
 
 from .._contracts import Frame, RabbitError, Screen
+from .._power import PowerRequest
 
 
 class Point(ctypes.Structure):
@@ -62,6 +63,7 @@ class Backend:
         self.ax = library("ApplicationServices")
         self.carbon = library("Carbon")
         self.appkit = library("AppKit")
+        self.iokit = library("IOKit")
         self.objc = library("objc")
         pointer, uint32, uint64 = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64
         int32, int64 = ctypes.c_int32, ctypes.c_int64
@@ -85,6 +87,8 @@ class Backend:
         self.dictionary_value = bind(self.cf, "CFDictionaryGetValue", pointer, [pointer, pointer])
         self.number_value = bind(self.cf, "CFNumberGetValue", ctypes.c_bool, [pointer, int32, pointer])
         self.string_create = bind(self.cf, "CFStringCreateWithCString", pointer, [pointer, ctypes.c_char_p, uint32])
+        self.power_create = bind(self.iokit, "IOPMAssertionCreateWithName", int32, [pointer, uint32, pointer, ctypes.POINTER(uint32)])
+        self.power_release = bind(self.iokit, "IOPMAssertionRelease", int32, [uint32])
         self.string_compare = bind(self.cf, "CFStringCompare", int64, [pointer, pointer, uint64])
         self.string_length = bind(self.cf, "CFStringGetLength", int64, [pointer])
         self.string_capacity = bind(self.cf, "CFStringGetMaximumSizeForEncoding", int64, [int64, uint32])
@@ -154,6 +158,33 @@ class Backend:
 
     def permissions(self):
         return bool(self.input_access()), bool(self.capture_access()), bool(self.ax_access())
+
+    def keep_awake(self, display):
+        assertions = []
+
+        def release():
+            for identifier in reversed(assertions[:]):
+                if self.power_release(identifier) == 0:
+                    assertions.remove(identifier)
+            if assertions:
+                raise RabbitError("platform_error", "Cannot release a macOS keep-awake assertion")
+
+        request = PowerRequest(release)
+        try:
+            types = ["PreventUserIdleSystemSleep"]
+            if display:
+                types.append("PreventUserIdleDisplaySleep")
+            with self._string("Rabbit desktop automation") as reason:
+                for kind in types:
+                    with self._string(kind) as assertion_type:
+                        identifier = ctypes.c_uint32()
+                        if self.power_create(assertion_type, 255, reason, ctypes.byref(identifier)) != 0:
+                            raise RabbitError("platform_error", "Cannot create a macOS keep-awake assertion")
+                        assertions.append(identifier.value)
+        except BaseException:
+            request.release()
+            raise
+        return request
 
     def _require_input(self):
         if not self._input_warning_emitted and not self.input_access():

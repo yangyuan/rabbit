@@ -27,6 +27,10 @@ Python scripts are plain `.py` files in `.rabbit/scripts`. Interpreter and hotke
 - Tools > Windows lists window titles, bundle IDs, and PIDs, with copy actions for identifiers and Python selectors.
 - Tools > Cursor shows live coordinates and a selectable, timestamped log of ID/hash changes, newest first, retaining 200 entries. Space freezes the display and logging; copied positions include the chosen normalized/native coordinate mode.
 
+On Windows, Tools > Cursor reads both the resource ID and image hash. An unavailable ID shows `0`, with no ID-to-image fallback; custom cursors can still have a hash. Record hashes on the target OS instead of reusing macOS or legacy Windows constants. The separate `mouse_get_cursor()` script API retains its legacy nonzero-ID-or-hash behavior.
+
+Operational bot failures now warn and return unavailable results rather than stopping a script. Missing hashes show `-` in the cursor log; unavailable positions clear the live position until a later sample recovers. Script callers must check `None` from geometry/screenshot queries before unpacking them. Validation errors and cancellation remain explicit, so End still stops automation.
+
 Scripts execute in subprocesses. Pause is cooperative through Rabbit calls; End requests cancellation and terminates an unresponsive run after a timeout. This is process isolation, not a sandbox. macOS may require permission for desktop automation and global hotkeys.
 
 ## Structure

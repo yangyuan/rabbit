@@ -4,6 +4,7 @@ const path = require('node:path');
 const { crc32 } = require('node:zlib');
 const { RabbitError } = require('../contracts');
 const { getFFI, bind } = require('../native');
+const { PowerRequest } = require('../power');
 
 const namedKeys = {
   enter: 0x24, return: 0x24, tab: 0x30, space: 0x31, backspace: 0x33, escape: 0x35, esc: 0x35,
@@ -22,13 +23,13 @@ function loadNative() {
   const ffi = getFFI();
   const framework = name => new ffi.DynamicLibrary(path.join(path.sep, 'System', 'Library', 'Frameworks', `${name}.framework`, name));
   const cg = framework('CoreGraphics'), cf = framework('CoreFoundation'), ax = framework('ApplicationServices');
-  const carbon = framework('Carbon'), appkit = framework('AppKit');
+  const carbon = framework('Carbon'), appkit = framework('AppKit'), iokit = framework('IOKit');
   const objcPath = path.join(path.sep, 'usr', 'lib', 'libobjc.A.dylib');
   const objc = new ffi.DynamicLibrary(objcPath);
   const geometricalCheck = bind(cg, 'CGRectGetMaxY', 'float64', ['float64', 'float64', 'float64', 'float64']);
   if (geometricalCheck(2, 3, 5, 7) !== 10) throw new RabbitError('unsupported', 'The runtime does not match the arm64 geometry ABI');
   const api = {
-    ffi, cg, cf, ax, carbon, appkit, objc, objcPath,
+    ffi, cg, cf, ax, carbon, appkit, iokit, objc, objcPath,
     messageCache: new Map(), selectors: new Map(),
     retain: bind(cf, 'CFRetain', 'pointer', ['pointer']),
     release: bind(cf, 'CFRelease', 'void', ['pointer']),
@@ -40,6 +41,8 @@ function loadNative() {
     dictionaryValue: bind(cf, 'CFDictionaryGetValue', 'pointer', ['pointer', 'pointer']),
     numberValue: bind(cf, 'CFNumberGetValue', 'uint8', ['pointer', 'int32', 'pointer']),
     stringCreate: bind(cf, 'CFStringCreateWithCString', 'pointer', ['pointer', 'string', 'uint32']),
+    powerCreate: bind(iokit, 'IOPMAssertionCreateWithName', 'int32', ['pointer', 'uint32', 'pointer', 'pointer']),
+    powerRelease: bind(iokit, 'IOPMAssertionRelease', 'int32', ['uint32']),
     stringCompare: bind(cf, 'CFStringCompare', 'int64', ['pointer', 'pointer', 'uint64']),
     stringLength: bind(cf, 'CFStringGetLength', 'int64', ['pointer']),
     stringCapacity: bind(cf, 'CFStringGetMaximumSizeForEncoding', 'int64', ['int64', 'uint32']),
@@ -163,6 +166,35 @@ class Backend {
   }
 
   permissions() { return [Boolean(this.native.inputAccess()), Boolean(this.native.captureAccess()), Boolean(this.native.axAccess())]; }
+
+  keep_awake(display) {
+    const native = this.native;
+    const assertions = [];
+    const request = new PowerRequest(() => {
+      for (const identifier of [...assertions].reverse()) {
+        if (native.powerRelease(identifier) === 0) assertions.splice(assertions.indexOf(identifier), 1);
+      }
+      if (assertions.length) throw new RabbitError('platform_error', 'Cannot release a macOS keep-awake assertion');
+    });
+    try {
+      const types = ['PreventUserIdleSystemSleep'];
+      if (display) types.push('PreventUserIdleDisplaySleep');
+      this._string('Rabbit desktop automation', reason => {
+        for (const kind of types) {
+          this._string(kind, type => {
+            const identifier = Buffer.alloc(4);
+            if (native.powerCreate(type, 255, reason, identifier) !== 0) throw new RabbitError('platform_error', 'Cannot create a macOS keep-awake assertion');
+            assertions.push(identifier.readUInt32LE());
+          });
+        }
+      });
+    } catch (error) {
+      request.release();
+      throw error;
+    }
+    return request;
+  }
+
   _inputAccess() {
     if (!this._inputWarningEmitted && !this.native.inputAccess()) {
       this._inputWarningEmitted = true;

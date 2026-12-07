@@ -2,6 +2,7 @@
 
 const { performance } = require('node:perf_hooks');
 const { RabbitError, arity, text, number, integer, keyChord } = require('./contracts');
+const { WarningLog, operationalError, recover, recoverSync } = require('./errors');
 const images = require('./images');
 
 class Rabbit {
@@ -16,6 +17,10 @@ class Rabbit {
     this._waiters = new Set();
     this._windows = new Map();
     this._nextWindow = 1;
+    this._awakeRequest = null;
+    this._awakeDisplay = null;
+    this._awakeGeneration = 0;
+    this._warnings = new WarningLog();
   }
 
   _platform() {
@@ -46,13 +51,20 @@ class Rabbit {
 
   pause() { arity(arguments, 0); this._paused = true; this._notify(); }
   resume() { arity(arguments, 0); this._paused = false; this._notify(); }
-  cancel() { arity(arguments, 0); this._cancelled = true; this._notify(); }
+  cancel() {
+    arity(arguments, 0);
+    this._cancelled = true;
+    try { this._releaseKeepAwake(); }
+    finally { this._notify(); }
+  }
 
   reset() {
     arity(arguments, 0);
     if (this._pending) throw new RabbitError('invalid_argument', 'Cancel and await active operations before resetting');
-    for (const window of this._windows.values()) window.release?.();
-    this._windows.clear();
+    this._releaseKeepAwake();
+    for (const [reference, window] of this._windows) {
+      if (this._releaseResource(window, 'reset')) this._windows.delete(reference);
+    }
     this._mode = 'normalized';
     this._paused = this._cancelled = false;
     this._tail = Promise.resolve();
@@ -73,7 +85,7 @@ class Rabbit {
     arity(arguments, 1);
     text(name, 'capability');
     const supported = ['input', 'capture', 'windows', 'normalized_dpi', 'native_dpi', 'cancellation'];
-    if (this.platform === 'win32') supported.push('vkey', 'cursor_id');
+    if (this.platform === 'win32') supported.push('vkey', 'cursor_id', 'cursor_hash');
     if (this.platform === 'darwin') supported.push('cursor_hash');
     return ['win32', 'darwin'].includes(this.platform) && supported.includes(name);
   }
@@ -97,21 +109,68 @@ class Rabbit {
 
   async _native(method, ...arguments_) {
     await this._checkpoint();
-    let result;
-    try {
-      result = await this._platform()[method](...arguments_);
-    } catch (error) {
-      if (error instanceof RabbitError) throw error;
-      throw new RabbitError('platform_error', error.message || String(error));
-    }
+    const result = await this._platform()[method](...arguments_);
     try { await this._checkpoint(); }
     catch (error) {
       if (method === 'list_windows') {
-        for (const entry of result) entry.window.release?.();
-      } else result?.release?.();
+        for (const entry of result) this._releaseResource(entry.window, 'window_release');
+      } else this._releaseResource(result, method);
       throw error;
     }
     return result;
+  }
+
+  _releaseResource(resource, operation) {
+    try { resource?.release?.(); }
+    catch (error) {
+      const failure = operationalError(error);
+      if (!failure) throw error;
+      this._warnings.warn(operation, failure);
+      return false;
+    }
+    return true;
+  }
+
+  _releaseKeepAwake() {
+    // Never queue cleanup behind paused or cancelled desktop operations.
+    this._awakeGeneration++;
+    if (!this._awakeRequest) return;
+    this._awakeDisplay = null;
+    if (!this._releaseResource(this._awakeRequest, 'keep_awake')) return;
+    this._awakeRequest = null;
+    this._awakeDisplay = null;
+  }
+
+  async keep_awake(enabled = true, display = true) {
+    arity(arguments, 0, 2);
+    if (typeof enabled !== 'boolean' || typeof display !== 'boolean') throw new RabbitError('invalid_argument', 'enabled and display must be booleans');
+    if (!enabled) { this._releaseKeepAwake(); return; }
+    if (!['win32', 'darwin'].includes(this.platform)) throw new RabbitError('unsupported', 'Keeping awake requires Windows or macOS');
+    const generation = this._awakeGeneration;
+    return this._operation(async () => {
+      if (generation !== this._awakeGeneration) {
+        await this._checkpoint();
+        return;
+      }
+      if (this._awakeRequest && this._awakeDisplay === display) return;
+      let request;
+      try {
+        // Install before the post-call checkpoint, so disabling while paused
+        // can release the request without waiting for resume.
+        request = await this._platform().keep_awake(display);
+        if (generation === this._awakeGeneration && !this._cancelled) {
+          this._awakeDisplay = null;
+          this._awakeRequest?.release();
+          this._awakeRequest = request;
+          this._awakeDisplay = display;
+          request = null;
+        }
+      } finally {
+        // Cleanup must not replace the error that aborted installation.
+        this._releaseResource(request, 'keep_awake');
+      }
+      await this._checkpoint();
+    });
   }
 
   async sleep(milliseconds) {
@@ -255,7 +314,7 @@ class Rabbit {
   _remember(window) {
     if (!window) return 0;
     if (this._windows.size >= 4096 || this._nextWindow >= Number.MAX_SAFE_INTEGER) {
-      window.release?.();
+      this._releaseResource(window, 'window_release');
       throw new RabbitError('invalid_argument', 'Release unused window references');
     }
     const reference = this._nextWindow++;
@@ -279,7 +338,7 @@ class Rabbit {
         });
       } catch (error) {
         for (const reference of created) this._windows.delete(reference);
-        for (const entry of windows) entry.window.release?.();
+        for (const entry of windows) this._releaseResource(entry.window, 'window_release');
         throw error;
       }
     });
@@ -328,17 +387,41 @@ class Rabbit {
 
   async mouse_get_cursor_id() {
     arity(arguments, 0);
-    if (this.platform !== 'win32') throw new RabbitError('unsupported', 'Cursor resource identifiers are Windows-specific');
-    return this._operation(() => this._native('cursor_id'));
+    return this._operation(() => this.platform === 'win32' ? this._native('cursor_id') : 0);
   }
 
-  async mouse_get_cursor() { arity(arguments, 0); return this.mouse_get_cursor_id(); }
+  async mouse_get_cursor() {
+    arity(arguments, 0);
+    if (this.platform !== 'win32') throw new RabbitError('unsupported', 'Legacy cursor ID-or-hash lookup is Windows-specific');
+    return this._operation(async () => {
+      const identifier = await this._native('cursor_id');
+      return identifier || this._native('cursor_hash');
+    });
+  }
   async mouse_get_cursor_hash() {
     arity(arguments, 0);
-    if (this.platform !== 'darwin') throw new RabbitError('unsupported', 'Cursor image hashes are currently supported on macOS only');
+    if (!['win32', 'darwin'].includes(this.platform)) throw new RabbitError('unsupported', 'Cursor image hashes require Windows or macOS');
     return this._operation(() => this._native('cursor_hash'));
   }
   async system_hotkey() { arity(arguments, 3); throw new RabbitError('unsupported', 'Global hotkeys are not supported in this bot version'); }
 }
+
+// Only public methods recover. Internal failures must unwind before a default
+// is returned, preventing dependent actions from using fabricated geometry/data.
+const defaults = {
+  keep_awake: () => undefined, sleep: () => undefined, press: () => undefined,
+  input: () => undefined, keyboard_press_native: () => undefined, keyboard_press_vkey: () => undefined,
+  screen: () => null, dimensions: () => null, permissions: () => [false, false, false],
+  moveto: () => undefined, position: () => null, click: () => undefined,
+  doubleclick: () => undefined, rightclick: () => undefined, scroll: () => undefined,
+  screenshot: () => null, findcolor: () => [-1, -1], window_list: () => [],
+  window_find: () => 0, window_focused: () => 0, window_rect: () => null,
+  window_release: () => undefined, mouse_get_cursor_id: () => 0,
+  mouse_get_cursor: () => null, mouse_get_cursor_hash: () => null, system_hotkey: () => undefined,
+};
+for (const [name, fallback] of Object.entries(defaults)) {
+  Rabbit.prototype[name] = recover(Rabbit.prototype[name], name, fallback);
+}
+Rabbit.prototype.log = recoverSync(Rabbit.prototype.log, 'log', () => undefined);
 
 module.exports = { Rabbit };

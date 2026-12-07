@@ -48,6 +48,7 @@ class FakeBackend {
   }
   window_rect() { return [...fixture.window_rect]; }
   cursor_id() { return 42; }
+  cursor_hash() { return 0x89abcdef; }
 }
 
 function context() {
@@ -60,7 +61,7 @@ test('public package uses built-in FFI', () => {
   assert.equal(typeof require('node:ffi').DynamicLibrary, 'function');
   assert.equal(typeof rabbit.Rabbit, 'function');
   assert.equal(rabbit.coordinate_mode(), 'normalized');
-  for (const name of ['window_list', 'window_find', 'window_focused', 'window_rect', 'window_release']) {
+  for (const name of ['window_list', 'window_find', 'window_focused', 'window_rect', 'window_release', 'keep_awake']) {
     assert.equal(typeof rabbit[name], 'function');
   }
 });
@@ -87,7 +88,7 @@ test('validates arguments before native calls', async () => {
   await assert.rejects(bot.press(), { code: 'invalid_argument' });
   await assert.rejects(bot.press('F12', 'extra'), { code: 'invalid_argument' });
   assert.throws(() => bot.coordinate_mode('guess'), { code: 'invalid_argument' });
-  await assert.rejects(bot.moveto(-1, 0), { code: 'unsupported' });
+  assert.equal(await bot.moveto(-1, 0), undefined);
 });
 
 test('capture, matching, and pointer coordinates agree', async () => {
@@ -185,11 +186,11 @@ test('window references and mode reset', async () => {
   bot.coordinate_mode('native');
   assert.deepEqual(await bot.window_rect(reference), [2, 2, 4, 4]);
   await bot.window_release(reference);
-  await assert.rejects(bot.window_rect(reference), { code: 'stale_window' });
+  assert.equal(await bot.window_rect(reference), null);
   reference = await bot.window_focused();
   bot.reset();
   assert.equal(bot.coordinate_mode(), 'normalized');
-  await assert.rejects(bot.window_rect(reference), { code: 'stale_window' });
+  assert.equal(await bot.window_rect(reference), null);
   assert.equal(await bot.window_find('missing'), 0);
 });
 
@@ -227,9 +228,9 @@ test('window selectors reject invalid or wrong-platform values', async () => {
   const { bot, backend } = context();
   await assert.rejects(bot.window_find(), { code: 'invalid_argument' });
   await assert.rejects(bot.window_find('Document', '', 'invalid\0id'), { code: 'invalid_argument' });
-  await assert.rejects(bot.window_find('Document', '', 'com.example.Editor'), { code: 'unsupported' });
+  assert.equal(await bot.window_find('Document', '', 'com.example.Editor'), 0);
   const mac = new Rabbit({ backend, platform: 'darwin' });
-  await assert.rejects(mac.window_find('Document', 'EditorWindow'), { code: 'unsupported' });
+  assert.equal(await mac.window_find('Document', 'EditorWindow'), 0);
   await bot.window_find('', 'EditorWindow');
   assert.deepEqual(backend.windowSelector, ['', 'EditorWindow', '']);
 });
@@ -264,18 +265,30 @@ test('clicks and optional capabilities', async () => {
   await bot.rightclick();
   assert.deepEqual(backend.clicked, ['right', 1]);
   for (const feature of fixture.unsupported_capabilities) assert.equal(bot.capability(feature), false);
-  await assert.rejects(bot.system_hotkey(0, 0, 0), { code: 'unsupported' });
-  await assert.rejects(bot.mouse_get_cursor_hash(), { code: 'unsupported' });
+  assert.equal(await bot.system_hotkey(0, 0, 0), undefined);
+  assert.equal(await bot.mouse_get_cursor_hash(), 0x89abcdef);
 });
 
-test('cursor IDs, their alias, and macOS hashes have distinct capabilities', async () => {
+test('cursor IDs stay separate from legacy fallback and platform hashes', async () => {
   const { bot, backend } = context();
   let calls = 0;
   backend.cursor_hash = () => { calls++; return 0x89abcdef; };
   assert.equal(bot.capability('cursor_id'), true);
-  assert.equal(bot.capability('cursor_hash'), false);
+  assert.equal(bot.capability('cursor_hash'), true);
   assert.equal(await bot.mouse_get_cursor_id(), 42);
   assert.equal(await bot.mouse_get_cursor(), 42);
+  assert.equal(calls, 0);
+  assert.equal(await bot.mouse_get_cursor_hash(), 0x89abcdef);
+  bot.coordinate_mode('native');
+  assert.equal(await bot.mouse_get_cursor_hash(), 0x89abcdef);
+  backend.cursor_id = () => 0;
+  assert.equal(await bot.mouse_get_cursor_id(), 0);
+  assert.equal(calls, 2);
+  assert.equal(await bot.mouse_get_cursor(), 0x89abcdef);
+  const hash = backend.cursor_hash;
+  backend.cursor_hash = () => { calls++; return 0; };
+  assert.equal(await bot.mouse_get_cursor(), 0);
+  backend.cursor_hash = hash;
 
   const mac = new Rabbit({ backend, platform: 'darwin' });
   assert.equal(mac.capability('cursor_id'), false);
@@ -283,12 +296,244 @@ test('cursor IDs, their alias, and macOS hashes have distinct capabilities', asy
   assert.equal(await mac.mouse_get_cursor_hash(), 0x89abcdef);
   mac.coordinate_mode('native');
   assert.equal(await mac.mouse_get_cursor_hash(), 0x89abcdef);
-  await assert.rejects(mac.mouse_get_cursor_id(), { code: 'unsupported' });
-  await assert.rejects(mac.mouse_get_cursor(), { code: 'unsupported' });
+  assert.equal(await mac.mouse_get_cursor_id(), 0);
+  assert.equal(await mac.mouse_get_cursor(), null);
   await assert.rejects(mac.mouse_get_cursor_hash('extra'), { code: 'invalid_argument' });
   mac.cancel();
   await assert.rejects(mac.mouse_get_cursor_hash(), { code: 'cancelled' });
-  assert.equal(calls, 2);
+  await assert.rejects(mac.mouse_get_cursor_id(), { code: 'cancelled' });
+  assert.equal(calls, 6);
+});
+
+function winCursorBackend() {
+  const { Backend } = require(path.join(path.dirname(__dirname), 'src', 'backends', 'win32'));
+  const backend = Object.create(Backend.prototype);
+  const state = {
+    handle: 101n, snapshot: 102n, flags: 0, resource: 42, width: 2, height: 1, hotspot: [1, 0], monochrome: false,
+    pixel: Buffer.from([16, 32, 48, 0]), deleted: [], selected: [], deletedDcs: [], released: [], draws: 0, icons: 0,
+    copied: [], destroyed: [], cursorReads: 0, error: 6,
+  };
+  const pixels = Buffer.alloc(8);
+  backend.native = {
+    dpi: () => 1n,
+    cursor: cursor => {
+      state.cursorReads++;
+      cursor.writeUInt32LE(state.flags, 4); cursor.writeBigUInt64LE(state.handle, 8); return 1;
+    },
+    copyImage: (handle, type, width, height, flags) => {
+      assert.deepEqual([handle, type, width, height, flags], [state.handle, 2, 0, 0, 0]);
+      state.copied.push([handle, type, width, height, flags]);
+      return state.snapshot;
+    },
+    destroyCursor: handle => { state.destroyed.push(handle); return 1; },
+    icon: (handle, icon) => {
+      state.icons++;
+      icon.writeBigUInt64LE(201n, 16); icon.writeBigUInt64LE(202n, 24);
+      icon.writeUInt16LE(state.resource, 32); return 1;
+    },
+    cursorImage: (handle, icon) => {
+      assert.equal(handle, state.snapshot);
+      icon.writeUInt32LE(state.hotspot[0], 4); icon.writeUInt32LE(state.hotspot[1], 8);
+      icon.writeBigUInt64LE(201n, 16); icon.writeBigUInt64LE(state.monochrome ? 0n : 202n, 24); return 1;
+    },
+    bitmapInfo: (handle, size, bounds) => {
+      assert.equal(handle, state.monochrome ? 201n : 202n);
+      bounds.writeInt32LE(state.width, 4); bounds.writeInt32LE(state.height * (state.monochrome ? 2 : 1), 8); return size;
+    },
+    getDc: () => 301n, createDc: () => 302n,
+    dib: (screen, info, mode, output) => { output.writeBigUInt64LE(305n); return 303n; },
+    select: (dc, object) => { state.selected.push([dc, object]); return 304n; },
+    drawIcon: (dc, x, y, handle, width, height, step, brush, flags) => {
+      assert.deepEqual([handle, width, height, step, flags], [state.snapshot, 2, 1, 0, 3]);
+      state.draws++; state.pixel.copy(pixels); return 1;
+    },
+    flush: () => 1,
+    lastError: () => state.error,
+    setLastError: code => { assert.equal(code, 0); },
+    ffi: { toBuffer: (pointer, size, copy = true) => {
+      assert.equal(size, 8);
+      assert.equal(copy, false, 'Cursor rendering must use a live writable DIB view');
+      return copy ? Buffer.from(pixels) : pixels;
+    } },
+    deleteObject: object => state.deleted.push(object),
+    deleteDc: dc => state.deletedDcs.push(dc),
+    releaseDc: (window, dc) => state.released.push([window, dc]),
+  };
+  return { backend, state };
+}
+
+test('Windows IDs return zero when unavailable, with no image fallback', () => {
+  const { backend, state } = winCursorBackend();
+  backend.native.cursorImage = () => { throw new Error('Unexpected image fallback'); };
+  for (const flags of [0, 1, 2]) {
+    for (const resource of [0, 42]) {
+      state.flags = flags; state.resource = resource;
+      assert.equal(backend.cursor_id(), resource);
+    }
+  }
+  state.handle = 0n;
+  assert.equal(backend.cursor_id(), 0);
+  assert.equal(state.icons, 6);
+  backend.native.cursor = () => 0;
+  assert.equal(backend.cursor_id(), 0);
+  assert.equal(state.draws, 0);
+  assert.deepEqual(state.copied, []);
+  assert.deepEqual(state.destroyed, []);
+  const second = winCursorBackend();
+  const icon = second.backend.native.icon;
+  second.backend.native.icon = (...args) => { icon(...args); return 0; };
+  assert.equal(second.backend.cursor_id(), 0);
+  assert.deepEqual(second.state.deleted, [201n, 202n]);
+  assert.equal(second.state.draws, 0);
+});
+
+test('Windows hashes encode image, transparency and hotspot and release GDI objects', () => {
+  const { backend, state } = winCursorBackend();
+  const header = Buffer.from('0200000001000000000000000000f03f0000000000000000', 'hex');
+  const rgba = Buffer.from('302010ff000000ff302010ffffffffffff', 'hex');
+  const original = backend.cursor_hash();
+  assert.equal(original, crc32(Buffer.concat([header, rgba])));
+  assert.deepEqual(state.selected, [[302n, 303n], [302n, 304n]]);
+  assert.deepEqual(state.deleted, [303n, 201n, 202n]);
+  assert.deepEqual(state.deletedDcs, [302n]);
+  assert.deepEqual(state.released, [[null, 301n]]);
+  assert.deepEqual(state.copied, [[101n, 2, 0, 0, 0]]);
+  assert.deepEqual(state.destroyed, [102n]);
+  state.handle = 999n; state.pixel[3] = 255;
+  assert.equal(backend.cursor_hash(), original);
+  state.pixel[0] = 17;
+  assert.notEqual(backend.cursor_hash(), original);
+  state.pixel[0] = 16; state.hotspot[0] = 0;
+  assert.notEqual(backend.cursor_hash(), original);
+});
+
+test('Windows monochrome cursors use half the mask height', () => {
+  const { backend, state } = winCursorBackend();
+  state.monochrome = true;
+  backend.cursor_hash();
+  assert.equal(state.draws, 2);
+  assert.deepEqual(state.deleted, [303n, 201n]);
+});
+
+test('Windows invalid or missing cursor images fail before allocation', () => {
+  for (const width of [0, 4097]) {
+    const { backend, state } = winCursorBackend();
+    state.width = width;
+    backend.native.dib = () => { throw new Error('Unexpected allocation'); };
+    assert.throws(() => backend.cursor_hash(), { code: 'unsupported' });
+  }
+  const { backend, state } = winCursorBackend();
+  state.handle = 0n;
+  assert.throws(() => backend.cursor_hash(), { code: 'unsupported' });
+  assert.deepEqual(state.deleted, []);
+  assert.deepEqual(state.copied, []);
+  assert.deepEqual(state.destroyed, []);
+});
+
+test('Windows cursor drawing failures release owned resources', () => {
+  const { backend, state } = winCursorBackend();
+  backend.native.drawIcon = () => 0;
+  assert.throws(() => backend.cursor_hash(), /DrawIconEx, WinError 6/);
+  assert.deepEqual(state.deleted, [303n, 201n, 202n]);
+  assert.deepEqual(state.deletedDcs, [302n]);
+  assert.deepEqual(state.released, [[null, 301n]]);
+  assert.deepEqual(state.destroyed, [102n]);
+});
+
+test('Windows hashes use one owned snapshot even when the game replaces the source cursor', () => {
+  const { backend, state } = winCursorBackend();
+  const copy = backend.native.copyImage, draw = backend.native.drawIcon;
+  backend.native.copyImage = (...args) => { const result = copy(...args); state.handle = 999n; return result; };
+  backend.native.drawIcon = (...args) => { const result = draw(...args); state.handle++; return result; };
+  const header = Buffer.from('0200000001000000000000000000f03f0000000000000000', 'hex');
+  const rgba = Buffer.from('302010ff000000ff302010ffffffffffff', 'hex');
+  assert.equal(backend.cursor_hash(), crc32(Buffer.concat([header, rgba])));
+  assert.deepEqual(state.copied, [[101n, 2, 0, 0, 0]]);
+  assert.deepEqual(state.destroyed, [102n]);
+  assert.equal(state.cursorReads, 1);
+  assert.equal(state.draws, 2);
+});
+
+test('Windows snapshot acquisition retries with a fresh handle after invalidation', () => {
+  const { backend, state } = winCursorBackend();
+  const copy = backend.native.copyImage;
+  backend.native.copyImage = (...args) => {
+    if (state.copied.length === 0) {
+      state.copied.push(args); state.handle = 999n; return 0n;
+    }
+    return copy(...args);
+  };
+  state.error = 1402;
+  assert.equal(typeof backend.cursor_hash(), 'number');
+  assert.deepEqual(state.copied, [[101n, 2, 0, 0, 0], [999n, 2, 0, 0, 0]]);
+  assert.equal(state.cursorReads, 2);
+  assert.deepEqual(state.destroyed, [102n]);
+});
+
+test('Windows snapshot retries are bounded and limited to invalid-handle errors', () => {
+  for (const code of [6, 1402, 1414, 0, 5, 8]) {
+    const { backend, state } = winCursorBackend();
+    state.error = code;
+    backend.native.copyImage = (...args) => { state.copied.push(args); return 0n; };
+    assert.throws(() => backend.cursor_hash(), new RegExp(`CopyImage, WinError ${code}`));
+    const attempts = [6, 1402, 1414].includes(code) ? 3 : 1;
+    assert.equal(state.copied.length, attempts);
+    assert.equal(state.cursorReads, attempts);
+    assert.equal(state.draws, 0);
+    assert.deepEqual(state.destroyed, []);
+    assert.deepEqual(state.deleted, []);
+  }
+});
+
+test('Windows owned snapshots are released on metadata failure', () => {
+  const { backend, state } = winCursorBackend();
+  state.error = 1402;
+  backend.native.cursorImage = () => 0;
+  assert.throws(() => backend.cursor_hash(), /GetIconInfo, WinError 1402/);
+  assert.deepEqual(state.destroyed, [102n]);
+  assert.equal(state.draws, 0);
+  assert.deepEqual(state.deletedDcs, []);
+});
+
+test('Windows draw errors retain the code from before cleanup and are not retried', () => {
+  const { backend, state } = winCursorBackend();
+  state.error = 1402;
+  let draws = 0;
+  backend.native.drawIcon = () => { draws++; return 0; };
+  backend.native.destroyCursor = handle => { state.destroyed.push(handle); state.error = 0; return 1; };
+  assert.throws(() => backend.cursor_hash(), /DrawIconEx, WinError 1402/);
+  assert.equal(draws, 1);
+  assert.equal(state.copied.length, 1);
+  assert.deepEqual(state.destroyed, [102n]);
+});
+
+test('Windows cursor query failure does not acquire or destroy a snapshot', () => {
+  const { backend, state } = winCursorBackend();
+  state.error = 5;
+  backend.native.cursor = () => 0;
+  assert.throws(() => backend.cursor_hash(), /GetCursorInfo, WinError 5/);
+  assert.deepEqual(state.copied, []);
+  assert.deepEqual(state.destroyed, []);
+});
+
+test('persistent invalid cursor handles still warn and return null at the public API', async t => {
+  const { backend, state } = winCursorBackend();
+  const bot = new Rabbit({ backend, platform: 'win32' });
+  state.error = 1402;
+  backend.native.copyImage = () => 0n;
+  const warnings = [];
+  t.mock.method(console, 'warn', message => warnings.push(message));
+  assert.equal(await bot.mouse_get_cursor_hash(), null);
+  assert.equal(state.cursorReads, 3);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /CopyImage, WinError 1402/);
+});
+
+test('Windows cursor fallback preserves cancellation', async () => {
+  const { bot, backend } = context();
+  backend.cursor_id = () => { throw new Error('Unexpected cursor lookup'); };
+  bot.cancel();
+  await assert.rejects(bot.mouse_get_cursor(), { code: 'cancelled' });
 });
 
 function macCursorBackend() {

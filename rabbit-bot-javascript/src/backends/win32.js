@@ -2,6 +2,8 @@
 
 const { RabbitError } = require('../contracts');
 const { getFFI, bind, utf16 } = require('../native');
+const { crc32 } = require('node:zlib');
+const { PowerRequest } = require('../power');
 
 const namedKeys = {
   enter: 13, return: 13, escape: 27, esc: 27, tab: 9, space: 32, backspace: 8,
@@ -20,8 +22,15 @@ function loadNative() {
   const user = new ffi.DynamicLibrary('user32.dll');
   const gdi = new ffi.DynamicLibrary('gdi32.dll');
   const shcore = new ffi.DynamicLibrary('shcore.dll');
+  const kernel = new ffi.DynamicLibrary('kernel32.dll');
   native = {
-    ffi, user, gdi, shcore,
+    ffi, user, gdi, shcore, kernel,
+    powerCreate: bind(kernel, 'PowerCreateRequest', 'pointer', ['pointer']),
+    powerSet: bind(kernel, 'PowerSetRequest', 'int32', ['pointer', 'int32']),
+    powerClear: bind(kernel, 'PowerClearRequest', 'int32', ['pointer', 'int32']),
+    closeHandle: bind(kernel, 'CloseHandle', 'int32', ['pointer']),
+    lastError: bind(kernel, 'GetLastError', 'uint32', []),
+    setLastError: bind(kernel, 'SetLastError', 'void', ['uint32']),
     dpi: bind(user, 'SetThreadDpiAwarenessContext', 'int64', ['int64']),
     desktop: bind(user, 'GetDesktopWindow', 'pointer', []),
     monitorWindow: bind(user, 'MonitorFromWindow', 'pointer', ['pointer', 'uint32']),
@@ -43,6 +52,11 @@ function loadNative() {
     windowRect: bind(user, 'GetWindowRect', 'int32', ['pointer', 'pointer']),
     cursor: bind(user, 'GetCursorInfo', 'int32', ['pointer']),
     icon: bind(user, 'GetIconInfoExW', 'int32', ['pointer', 'pointer']),
+    cursorImage: bind(user, 'GetIconInfo', 'int32', ['pointer', 'pointer']),
+    copyImage: bind(user, 'CopyImage', 'pointer', ['pointer', 'uint32', 'int32', 'int32', 'uint32']),
+    destroyCursor: bind(user, 'DestroyCursor', 'int32', ['pointer']),
+    drawIcon: bind(user, 'DrawIconEx', 'int32', ['pointer', 'int32', 'int32', 'pointer', 'int32', 'int32', 'uint32', 'pointer', 'uint32']),
+    bitmapInfo: bind(gdi, 'GetObjectW', 'int32', ['pointer', 'int32', 'pointer']),
     getDc: bind(user, 'GetDC', 'pointer', ['pointer']),
     releaseDc: bind(user, 'ReleaseDC', 'int32', ['pointer', 'pointer']),
     createDc: bind(gdi, 'CreateCompatibleDC', 'pointer', ['pointer']),
@@ -101,6 +115,44 @@ class Backend {
 
   screen() { return this._dpi(() => this._screen()); }
   permissions() { return [true, true, true]; }
+
+  keep_awake(display) {
+    const native = this.native;
+    const reason = utf16('Rabbit desktop automation');
+    // Win64 REASON_CONTEXT is 32 bytes. Keep the UTF-16 text in the same
+    // buffer so its backing memory stays alive throughout PowerCreateRequest.
+    const context = Buffer.alloc(32 + reason.length);
+    context.writeUInt32LE(1, 4); // Version 0, SIMPLE_STRING.
+    context.writeBigUInt64LE(native.ffi.getRawPointer(context) + 32n, 8);
+    reason.copy(context, 32);
+    let handle = native.powerCreate(context);
+    if (!handle || handle === 0xffffffffffffffffn) throw new RabbitError('platform_error', 'Cannot create a Windows keep-awake request');
+    const active = [];
+    const request = new PowerRequest(() => {
+      if (!handle) return;
+      try {
+        for (const kind of [...active].reverse()) {
+          if (native.powerClear(handle, kind)) active.splice(active.indexOf(kind), 1);
+        }
+      } finally {
+        // Closing the owned handle also drops any remaining requests.
+        if (!native.closeHandle(handle)) throw new RabbitError('platform_error', 'Cannot release the Windows keep-awake request');
+        handle = 0n;
+        active.length = 0;
+      }
+    });
+    try {
+      // SystemRequired = 1; DisplayRequired = 0.
+      for (const kind of display ? [1, 0] : [1]) {
+        if (!native.powerSet(handle, kind)) throw new RabbitError('platform_error', 'Cannot enable the Windows keep-awake request');
+        active.push(kind);
+      }
+    } catch (error) {
+      request.release();
+      throw error;
+    }
+    return request;
+  }
 
   _send(events) {
     if (events.length && this.native.send(events.length, Buffer.concat(events), 40) !== events.length) {
@@ -284,14 +336,116 @@ class Backend {
 
   cursor_id() {
     const cursor = Buffer.alloc(24); cursor.writeUInt32LE(24);
+    if (!this.native.cursor(cursor)) return 0;
+    const handle = cursor.readBigUInt64LE(8);
+    if (!handle) return 0;
     const icon = Buffer.alloc(1080); icon.writeUInt32LE(1080);
-    if (!this.native.cursor(cursor) || !this.native.icon(cursor.readBigUInt64LE(8), icon)) throw new RabbitError('platform_error', 'Cannot inspect the cursor');
-    const mask = icon.readBigUInt64LE(16), color = icon.readBigUInt64LE(24);
-    if (mask) this.native.deleteObject(mask);
-    if (color) this.native.deleteObject(color);
-    const identifier = icon.readUInt16LE(32);
-    if (!identifier) throw new RabbitError('unsupported', 'The cursor has no resource identifier');
-    return identifier;
+    try {
+      if (!this.native.icon(handle, icon)) return 0;
+      return icon.readUInt16LE(32);
+    } finally {
+      const mask = icon.readBigUInt64LE(16), color = icon.readBigUInt64LE(24);
+      if (mask) this.native.deleteObject(mask);
+      if (color) this.native.deleteObject(color);
+    }
+  }
+
+  cursor_hash() { return this._dpi(() => this._cursor_hash()); }
+
+  _cursorSnapshot() {
+    const native = this.native;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const cursor = Buffer.alloc(24); cursor.writeUInt32LE(24);
+      native.setLastError(0);
+      if (!native.cursor(cursor)) {
+        const code = native.lastError();
+        throw new RabbitError('platform_error', `Cannot inspect the Windows cursor (GetCursorInfo, WinError ${code})`);
+      }
+      const handle = cursor.readBigUInt64LE(8);
+      // Retained hidden handles remain inspectable, but are not ours to own.
+      if (!handle) throw new RabbitError('unsupported', 'Windows did not expose a cursor image');
+      native.setLastError(0);
+      // IMAGE_CURSOR, original dimensions, no COPYRETURNORG/COPYDELETEORG.
+      const snapshot = native.copyImage(handle, 2, 0, 0, 0);
+      if (snapshot) return snapshot;
+      const code = native.lastError();
+      // Reacquire only if the borrowed handle disappeared during copying.
+      if (![6, 1402, 1414].includes(code) || attempt === 2) {
+        throw new RabbitError('platform_error', `Cannot copy the Windows cursor image (CopyImage, WinError ${code})`);
+      }
+    }
+  }
+
+  _cursor_hash() {
+    const native = this.native;
+    const icon = Buffer.alloc(32);
+    let snapshot, screen, memory, bitmap, previous;
+    try {
+      snapshot = this._cursorSnapshot();
+      native.setLastError(0);
+      if (!native.cursorImage(snapshot, icon)) {
+        const code = native.lastError();
+        throw new RabbitError('platform_error', `Cannot read the Windows cursor image (GetIconInfo, WinError ${code})`);
+      }
+      const mask = icon.readBigUInt64LE(16), color = icon.readBigUInt64LE(24);
+      const source = color || mask;
+      if (!source) throw new RabbitError('unsupported', 'Windows cursor has no image bitmap');
+      const bounds = Buffer.alloc(32);
+      if (native.bitmapInfo(source, 32, bounds) !== 32) throw new RabbitError('platform_error', 'Cannot read Windows cursor bitmap dimensions');
+      const width = bounds.readInt32LE(4);
+      let height = bounds.readInt32LE(8);
+      if (!color) {
+        // Monochrome cursors stack the AND and XOR masks vertically.
+        if (height % 2) throw new RabbitError('unsupported', 'Invalid monochrome Windows cursor bitmap');
+        height /= 2;
+      }
+      if (width <= 0 || height <= 0 || width > 4096 || height > 4096) throw new RabbitError('unsupported', 'Windows cursor bitmap is too large or empty');
+      screen = native.getDc(null);
+      memory = screen ? native.createDc(screen) : 0n;
+      if (!screen || !memory) throw new RabbitError('platform_error', 'Cannot create Windows cursor drawing context');
+      const info = Buffer.alloc(40);
+      info.writeUInt32LE(40); info.writeInt32LE(width, 4); info.writeInt32LE(-height, 8);
+      info.writeUInt16LE(1, 12); info.writeUInt16LE(32, 14);
+      const output = Buffer.alloc(8);
+      bitmap = native.dib(screen, info, 0, output, null, 0);
+      const pointer = output.readBigUInt64LE();
+      if (!bitmap || !pointer) throw new RabbitError('platform_error', 'Cannot allocate Windows cursor image');
+      previous = native.select(memory, bitmap);
+      if (!previous || previous === 0xffffffffffffffffn) throw new RabbitError('platform_error', 'Cannot select Windows cursor bitmap');
+      const header = Buffer.alloc(24);
+      header.writeUInt32LE(width); header.writeUInt32LE(height, 4);
+      header.writeDoubleLE(icon.readUInt32LE(4), 8); header.writeDoubleLE(icon.readUInt32LE(8), 16);
+      let result = crc32(header);
+      const size = width * height * 4;
+      // This must be a live view: fill() initializes the DIB that GDI draws into.
+      const pixels = native.ffi.toBuffer(pointer, size, false);
+      // Both backgrounds retain transparency and monochrome inversion, without
+      // desktop content or undefined GDI alpha bytes.
+      for (const background of [Buffer.from([0, 0, 0, 255]), Buffer.from([255, 255, 255, 255])]) {
+        pixels.fill(background);
+        native.setLastError(0);
+        if (!native.drawIcon(memory, 0, 0, snapshot, width, height, 0, null, 3)) {
+          const code = native.lastError();
+          throw new RabbitError('platform_error', `Cannot draw the Windows cursor image (DrawIconEx, WinError ${code})`);
+        }
+        if (!native.flush()) throw new RabbitError('platform_error', 'Cannot flush Windows cursor drawing');
+        const rgba = Buffer.from(pixels);
+        for (let offset = 0; offset < size; offset += 4) {
+          const blue = rgba[offset]; rgba[offset] = rgba[offset + 2]; rgba[offset + 2] = blue; rgba[offset + 3] = 255;
+        }
+        result = crc32(rgba, result);
+      }
+      return result;
+    } finally {
+      if (previous && previous !== 0xffffffffffffffffn) native.select(memory, previous);
+      if (bitmap) native.deleteObject(bitmap);
+      if (memory) native.deleteDc(memory);
+      if (screen) native.releaseDc(null, screen);
+      const mask = icon.readBigUInt64LE(16), color = icon.readBigUInt64LE(24);
+      if (mask) native.deleteObject(mask);
+      if (color) native.deleteObject(color);
+      if (snapshot) native.destroyCursor(snapshot);
+    }
   }
 }
 

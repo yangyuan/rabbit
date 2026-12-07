@@ -1,8 +1,11 @@
 import asyncio
+import ctypes
 import json
 from pathlib import Path
+import struct
+from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 import zlib
 
 import rabbit
@@ -77,6 +80,9 @@ class FakeBackend:
     def cursor_id(self):
         return 42
 
+    def cursor_hash(self):
+        return 0x89abcdef
+
 
 class ContractTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -110,8 +116,8 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
             await self.bot.press()
         with self.error("invalid_argument"):
             self.bot.coordinate_mode("guess")
-        with self.error("unsupported"):
-            await self.bot.moveto(-1, 0)
+        with self.assertLogs("rabbit", level="WARNING"):
+            self.assertIsNone(await self.bot.moveto(-1, 0))
 
     async def test_normalized_and_native_capture(self):
         width, height, rgba = await self.bot.screenshot()
@@ -207,13 +213,12 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         self.bot.coordinate_mode("native")
         self.assertEqual(await self.bot.window_rect(reference), (2, 2, 4, 4))
         await self.bot.window_release(reference)
-        with self.error("stale_window"):
-            await self.bot.window_rect(reference)
+        with self.assertLogs("rabbit", level="WARNING"):
+            self.assertIsNone(await self.bot.window_rect(reference))
         reference = await self.bot.window_focused()
         self.bot.reset()
         self.assertEqual(self.bot.coordinate_mode(), "normalized")
-        with self.error("stale_window"):
-            await self.bot.window_rect(reference)
+        self.assertIsNone(await self.bot.window_rect(reference))
         self.assertEqual(await self.bot.window_find("missing"), 0)
 
     async def test_window_list_returns_usable_references(self):
@@ -245,11 +250,11 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
             await self.bot.window_find()
         with self.error("invalid_argument"):
             await self.bot.window_find("Document", bundle_id="invalid\0id")
-        with self.error("unsupported"):
-            await self.bot.window_find("Document", bundle_id="com.example.Editor")
+        with self.assertLogs("rabbit", level="WARNING"):
+            self.assertEqual(await self.bot.window_find("Document", bundle_id="com.example.Editor"), 0)
         bot = rabbit.Rabbit(backend=self.backend, platform="darwin")
-        with self.error("unsupported"):
-            await bot.window_find("Document", class_name="EditorWindow")
+        with self.assertLogs("rabbit", level="WARNING"):
+            self.assertEqual(await bot.window_find("Document", class_name="EditorWindow"), 0)
         await self.bot.window_find(class_name="EditorWindow")
         self.assertEqual(self.backend.window_selector, ("", "EditorWindow", ""))
 
@@ -271,10 +276,9 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.backend.clicked, ("right", 1))
         for feature in FIXTURE["unsupported_capabilities"]:
             self.assertFalse(self.bot.capability(feature))
-        with self.error("unsupported"):
-            await self.bot.system_hotkey(0, 0, 0)
-        with self.error("unsupported"):
-            await self.bot.mouse_get_cursor_hash()
+        with self.assertLogs("rabbit", level="WARNING"):
+            self.assertIsNone(await self.bot.system_hotkey(0, 0, 0))
+        self.assertEqual(await self.bot.mouse_get_cursor_hash(), 0x89abcdef)
 
     async def test_pause_resume_and_cancel(self):
         self.bot.pause()
@@ -296,12 +300,23 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         await self.bot.sleep(0)
 
 
-    async def test_cursor_ids_alias_and_macos_hashes(self):
+    async def test_cursor_ids_legacy_fallback_and_platform_hashes(self):
         self.backend.cursor_hash = Mock(return_value=0x89abcdef)
         self.assertTrue(self.bot.capability("cursor_id"))
-        self.assertFalse(self.bot.capability("cursor_hash"))
+        self.assertTrue(self.bot.capability("cursor_hash"))
         self.assertEqual(await self.bot.mouse_get_cursor_id(), 42)
         self.assertEqual(await self.bot.mouse_get_cursor(), 42)
+        self.backend.cursor_hash.assert_not_called()
+        self.assertEqual(await self.bot.mouse_get_cursor_hash(), 0x89abcdef)
+        self.bot.coordinate_mode("native")
+        self.assertEqual(await self.bot.mouse_get_cursor_hash(), 0x89abcdef)
+        self.backend.cursor_id = Mock(return_value=0)
+        self.assertEqual(await self.bot.mouse_get_cursor_id(), 0)
+        self.assertEqual(self.backend.cursor_hash.call_count, 2)
+        self.assertEqual(await self.bot.mouse_get_cursor(), 0x89abcdef)
+        self.backend.cursor_hash.return_value = 0
+        self.assertEqual(await self.bot.mouse_get_cursor(), 0)
+        self.backend.cursor_hash.return_value = 0x89abcdef
 
         bot = rabbit.Rabbit(backend=self.backend, platform="darwin")
         self.assertFalse(bot.capability("cursor_id"))
@@ -309,14 +324,300 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await bot.mouse_get_cursor_hash(), 0x89abcdef)
         bot.coordinate_mode("native")
         self.assertEqual(await bot.mouse_get_cursor_hash(), 0x89abcdef)
-        for method in (bot.mouse_get_cursor_id, bot.mouse_get_cursor):
-            with self.error("unsupported"):
-                await method()
+        self.assertEqual(await bot.mouse_get_cursor_id(), 0)
+        with self.assertLogs("rabbit", level="WARNING"):
+            self.assertIsNone(await bot.mouse_get_cursor())
 
         bot.cancel()
         with self.error("cancelled"):
             await bot.mouse_get_cursor_hash()
-        self.assertEqual(self.backend.cursor_hash.call_count, 2)
+        with self.error("cancelled"):
+            await bot.mouse_get_cursor_id()
+        self.assertEqual(self.backend.cursor_hash.call_count, 6)
+
+    async def test_cursor_fallback_preserves_cancellation(self):
+        self.backend.cursor_id = Mock(return_value=0)
+        self.backend.cursor_hash = Mock(return_value=123)
+        self.bot.cancel()
+        with self.error("cancelled"):
+            await self.bot.mouse_get_cursor()
+        self.backend.cursor_id.assert_not_called()
+        self.backend.cursor_hash.assert_not_called()
+
+    async def test_persistent_invalid_cursor_snapshot_warns_and_returns_none(self):
+        backend = WinBackend.__new__(WinBackend)
+
+        def cursor(pointer):
+            pointer._obj.cursor = 101
+            return True
+
+        backend.user = SimpleNamespace(
+            SetThreadDpiAwarenessContext=Mock(return_value=1),
+            GetCursorInfo=Mock(side_effect=cursor), CopyImage=Mock(return_value=None),
+            GetIconInfo=Mock(), DestroyCursor=Mock(),
+        )
+        bot = rabbit.Rabbit(backend=backend, platform="win32")
+        with (
+            patch("rabbit.backends.win32.ctypes.get_last_error", return_value=1402, create=True),
+            patch("rabbit.backends.win32.ctypes.set_last_error", create=True),
+            self.assertLogs("rabbit", level="WARNING") as warnings,
+        ):
+            self.assertIsNone(await bot.mouse_get_cursor_hash())
+        self.assertEqual(backend.user.GetCursorInfo.call_count, 3)
+        self.assertEqual(backend.user.CopyImage.call_count, 3)
+        backend.user.GetIconInfo.assert_not_called()
+        backend.user.DestroyCursor.assert_not_called()
+        self.assertEqual(len(warnings.records), 1)
+        self.assertIn("CopyImage, WinError 1402", warnings.output[0])
+        self.assertEqual(bot._pending, 0)
+
+
+class WinCursorTests(unittest.TestCase):
+    def setUp(self):
+        self.backend = WinBackend.__new__(WinBackend)
+        self.handle, self.flags, self.resource = 101, 0, 42
+        self.snapshot = 102
+        self.width, self.height, self.hotspot = 2, 1, (1, 0)
+        self.monochrome = False
+        self.pixel = b"\x10\x20\x30\0"
+        self.buffer = ctypes.create_string_buffer(8)
+        # Keep these tests runnable off Windows without touching OS cursor APIs.
+        last_error = patch("rabbit.backends.win32.ctypes.get_last_error", return_value=0, create=True)
+        self.last_error = last_error.start()
+        self.addCleanup(last_error.stop)
+        set_last_error = patch("rabbit.backends.win32.ctypes.set_last_error", create=True)
+        self.set_last_error = set_last_error.start()
+        self.addCleanup(set_last_error.stop)
+
+        def cursor(pointer):
+            pointer._obj.cursor, pointer._obj.flags = self.handle, self.flags
+            return True
+
+        def copy_image(handle, kind, width, height, flags):
+            self.assertEqual((handle, kind, width, height, flags), (self.handle, 2, 0, 0, 0))
+            return self.snapshot
+
+        def icon(handle, pointer):
+            info = pointer._obj
+            info.mask, info.color = 201, 0 if self.monochrome else 202
+            info.x, info.y = self.hotspot
+            if hasattr(info, "resource"):
+                info.resource = self.resource
+            else:
+                self.assertEqual(handle, self.snapshot)
+            return True
+
+        def bounds(handle, size, pointer):
+            pointer._obj.width = self.width
+            pointer._obj.height = self.height * (2 if self.monochrome else 1)
+            return size
+
+        def dib(screen, info, mode, output, section, offset):
+            output._obj.value = ctypes.addressof(self.buffer)
+            return 303
+
+        def draw(memory, x, y, handle, width, height, step, brush, flags):
+            self.assertEqual((handle, width, height, step, flags), (self.snapshot, 2, 1, 0, 3))
+            ctypes.memmove(self.buffer, self.pixel, 4)
+            return True
+
+        self.backend.user = SimpleNamespace(
+            GetCursorInfo=Mock(side_effect=cursor), GetIconInfoExW=Mock(side_effect=icon),
+            GetIconInfo=Mock(side_effect=icon), GetDC=Mock(return_value=301),
+            CopyImage=Mock(side_effect=copy_image), DestroyCursor=Mock(return_value=True),
+            ReleaseDC=Mock(), DrawIconEx=Mock(side_effect=draw),
+            SetThreadDpiAwarenessContext=Mock(return_value=1),
+        )
+        self.backend.gdi = SimpleNamespace(
+            GetObjectW=Mock(side_effect=bounds), CreateCompatibleDC=Mock(return_value=302),
+            CreateDIBSection=Mock(side_effect=dib), SelectObject=Mock(return_value=304),
+            DeleteObject=Mock(), DeleteDC=Mock(), GdiFlush=Mock(return_value=True),
+        )
+
+    def test_ids_include_zero_and_retained_hidden_handles(self):
+        for flags in (0, 1, 2):
+            for resource in (0, 42):
+                self.flags, self.resource = flags, resource
+                self.assertEqual(self.backend.cursor_id(), resource)
+        self.backend.user.GetIconInfo.assert_not_called()
+        self.backend.user.DrawIconEx.assert_not_called()
+        self.backend.user.CopyImage.assert_not_called()
+        self.backend.user.DestroyCursor.assert_not_called()
+        self.assertEqual(self.backend.gdi.DeleteObject.call_count, 12)
+
+    def test_unavailable_ids_return_zero_without_fallback_or_errors(self):
+        self.backend.user.GetCursorInfo.side_effect = None
+        self.backend.user.GetCursorInfo.return_value = False
+        self.assertEqual(self.backend.cursor_id(), 0)
+        self.backend.user.GetIconInfoExW.assert_not_called()
+        self.setUp()
+        self.handle = None
+        self.assertEqual(self.backend.cursor_id(), 0)
+        self.backend.user.GetIconInfoExW.assert_not_called()
+        self.setUp()
+        original = self.backend.user.GetIconInfoExW.side_effect
+        self.backend.user.GetIconInfoExW.side_effect = lambda *args: original(*args) and False
+        self.assertEqual(self.backend.cursor_id(), 0)
+        self.backend.user.GetIconInfo.assert_not_called()
+        self.assertEqual(self.backend.gdi.DeleteObject.call_args_list, [call(201), call(202)])
+
+    def test_hash_format_transparency_and_cleanup(self):
+        header = struct.pack("<IIdd", 2, 1, 1.0, 0.0)
+        pixels = bytes.fromhex("302010ff000000ff302010ffffffffffff")
+        self.assertEqual(self.backend.cursor_hash(), zlib.crc32(header + pixels))
+        self.assertEqual(self.backend.user.DrawIconEx.call_count, 2)
+        self.assertEqual(self.backend.gdi.SelectObject.call_args_list, [call(302, 303), call(302, 304)])
+        self.assertEqual(self.backend.gdi.DeleteObject.call_args_list, [call(303), call(201), call(202)])
+        self.backend.gdi.DeleteDC.assert_called_once_with(302)
+        self.backend.user.ReleaseDC.assert_called_once_with(None, 301)
+        self.backend.user.CopyImage.assert_called_once_with(101, 2, 0, 0, 0)
+        self.backend.user.DestroyCursor.assert_called_once_with(102)
+
+    def test_hash_depends_on_image_and_hotspot_not_handle_or_alpha(self):
+        original = self.backend.cursor_hash()
+        self.handle = 999
+        self.pixel = self.pixel[:3] + b"\xff"
+        self.assertEqual(self.backend.cursor_hash(), original)
+        self.pixel = b"\x11" + self.pixel[1:]
+        self.assertNotEqual(self.backend.cursor_hash(), original)
+        self.pixel = b"\x10\x20\x30\0"
+        self.hotspot = (0, 0)
+        self.assertNotEqual(self.backend.cursor_hash(), original)
+
+    def test_monochrome_cursor_uses_half_mask_height(self):
+        self.monochrome = True
+        self.backend.cursor_hash()
+        self.backend.gdi.GetObjectW.assert_called_once()
+        self.assertEqual(self.backend.gdi.GetObjectW.call_args.args[0], 201)
+        self.assertNotIn(call(202), self.backend.gdi.DeleteObject.call_args_list)
+
+    def test_invalid_images_are_rejected_before_allocation(self):
+        for width in (0, 4097):
+            self.width = width
+            with self.assertRaisesRegex(rabbit.RabbitError, "unsupported"):
+                self.backend.cursor_hash()
+        self.backend.gdi.CreateDIBSection.assert_not_called()
+
+    def test_draw_failure_releases_all_owned_resources(self):
+        self.backend.user.DrawIconEx.side_effect = None
+        self.backend.user.DrawIconEx.return_value = False
+        with (
+            patch("rabbit.backends.win32.ctypes.get_last_error", return_value=6, create=True),
+            self.assertRaisesRegex(rabbit.RabbitError, "DrawIconEx, WinError 6"),
+        ):
+            self.backend.cursor_hash()
+        self.assertEqual(self.backend.gdi.DeleteObject.call_args_list, [call(303), call(201), call(202)])
+        self.backend.gdi.DeleteDC.assert_called_once_with(302)
+        self.backend.user.ReleaseDC.assert_called_once_with(None, 301)
+        self.backend.user.DestroyCursor.assert_called_once_with(102)
+
+    def test_missing_handle_has_no_hash(self):
+        self.handle = None
+        with self.assertRaisesRegex(rabbit.RabbitError, "unsupported"):
+            self.backend.cursor_hash()
+        self.backend.user.GetIconInfo.assert_not_called()
+        self.backend.user.CopyImage.assert_not_called()
+        self.backend.user.DestroyCursor.assert_not_called()
+
+    def test_hash_uses_one_owned_snapshot_even_when_the_game_replaces_its_cursor(self):
+        copy_image = self.backend.user.CopyImage.side_effect
+        draw = self.backend.user.DrawIconEx.side_effect
+
+        def copy_then_replace(*args):
+            result = copy_image(*args)
+            self.handle = 999
+            return result
+
+        def draw_then_replace(*args):
+            result = draw(*args)
+            self.handle += 1
+            return result
+
+        self.backend.user.CopyImage.side_effect = copy_then_replace
+        self.backend.user.DrawIconEx.side_effect = draw_then_replace
+        header = struct.pack("<IIdd", 2, 1, 1.0, 0.0)
+        pixels = bytes.fromhex("302010ff000000ff302010ffffffffffff")
+        self.assertEqual(self.backend.cursor_hash(), zlib.crc32(header + pixels))
+        self.assertEqual(self.backend.user.GetIconInfo.call_args.args[0], 102)
+        self.assertEqual([args.args[3] for args in self.backend.user.DrawIconEx.call_args_list], [102, 102])
+        self.backend.user.DestroyCursor.assert_called_once_with(102)
+        self.backend.user.GetCursorInfo.assert_called_once()
+
+    def test_snapshot_reacquires_a_fresh_handle_after_a_transient_invalid_handle(self):
+        copy_image = self.backend.user.CopyImage.side_effect
+        calls = []
+
+        def copy_with_race(*args):
+            calls.append(args)
+            if len(calls) == 1:
+                self.handle = 999
+                return None
+            return copy_image(*args)
+
+        self.backend.user.CopyImage.side_effect = copy_with_race
+        self.last_error.return_value = 1402
+        self.assertIsInstance(self.backend.cursor_hash(), int)
+        self.assertEqual(calls, [(101, 2, 0, 0, 0), (999, 2, 0, 0, 0)])
+        self.assertEqual(self.backend.user.GetCursorInfo.call_count, 2)
+        self.backend.user.DestroyCursor.assert_called_once_with(102)
+
+    def test_snapshot_invalid_handle_retries_are_bounded(self):
+        self.backend.user.CopyImage.side_effect = None
+        self.backend.user.CopyImage.return_value = None
+        for code in (6, 1402, 1414):
+            with self.subTest(code=code):
+                self.last_error.return_value = code
+                self.backend.user.GetCursorInfo.reset_mock()
+                self.backend.user.CopyImage.reset_mock()
+                with self.assertRaisesRegex(rabbit.RabbitError, f"CopyImage, WinError {code}"):
+                    self.backend.cursor_hash()
+                self.assertEqual(self.backend.user.CopyImage.call_count, 3)
+                self.assertEqual(self.backend.user.GetCursorInfo.call_count, 3)
+        self.backend.user.GetIconInfo.assert_not_called()
+        self.backend.user.DrawIconEx.assert_not_called()
+        self.backend.user.DestroyCursor.assert_not_called()
+
+    def test_snapshot_does_not_retry_unrelated_errors(self):
+        self.backend.user.CopyImage.side_effect = None
+        self.backend.user.CopyImage.return_value = None
+        for code in (0, 5, 8):
+            with self.subTest(code=code):
+                self.last_error.return_value = code
+                self.backend.user.CopyImage.reset_mock()
+                with self.assertRaisesRegex(rabbit.RabbitError, f"CopyImage, WinError {code}"):
+                    self.backend.cursor_hash()
+                self.backend.user.CopyImage.assert_called_once_with(101, 2, 0, 0, 0)
+        self.backend.user.DestroyCursor.assert_not_called()
+
+    def test_snapshot_is_released_when_metadata_read_fails(self):
+        self.backend.user.GetIconInfo.side_effect = None
+        self.backend.user.GetIconInfo.return_value = False
+        self.last_error.return_value = 1402
+        with self.assertRaisesRegex(rabbit.RabbitError, "GetIconInfo, WinError 1402"):
+            self.backend.cursor_hash()
+        self.backend.user.DestroyCursor.assert_called_once_with(102)
+        self.backend.user.GetDC.assert_not_called()
+
+    def test_draw_error_is_captured_before_snapshot_cleanup_and_not_retried(self):
+        self.backend.user.DrawIconEx.side_effect = None
+        self.backend.user.DrawIconEx.return_value = False
+        self.last_error.return_value = 1402
+        self.backend.user.DestroyCursor.side_effect = lambda handle: setattr(self.last_error, "return_value", 0)
+        with self.assertRaisesRegex(rabbit.RabbitError, "DrawIconEx, WinError 1402"):
+            self.backend.cursor_hash()
+        self.backend.user.DrawIconEx.assert_called_once()
+        self.backend.user.CopyImage.assert_called_once()
+        self.backend.user.DestroyCursor.assert_called_once_with(102)
+
+    def test_query_failure_keeps_native_error_and_does_not_copy(self):
+        self.backend.user.GetCursorInfo.side_effect = None
+        self.backend.user.GetCursorInfo.return_value = False
+        self.last_error.return_value = 5
+        with self.assertRaisesRegex(rabbit.RabbitError, "GetCursorInfo, WinError 5"):
+            self.backend.cursor_hash()
+        self.backend.user.GetCursorInfo.assert_called_once()
+        self.backend.user.CopyImage.assert_not_called()
+        self.backend.user.DestroyCursor.assert_not_called()
 
 
 class MacCursorHashTests(unittest.TestCase):

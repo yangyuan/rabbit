@@ -8,7 +8,6 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from rabbit import RabbitError
 from rabbit_app.controller import AppController
 from rabbit_app.editing import character_index, indent_selection, replace_selection, selection_offset
 from rabbit_app.execution import ScriptRunner, python_command
@@ -213,19 +212,58 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(inspection.cursor_bot.mouse_get_cursor_id.await_count, int(capability == "cursor_id"))
                 self.assertEqual(inspection.cursor_bot.mouse_get_cursor_hash.await_count, int(capability == "cursor_hash"))
 
+    async def test_windows_cursor_with_no_id_still_has_a_hash(self):
+        inspection = Inspection.__new__(Inspection)
+        inspection.cursor_bot = SimpleNamespace(
+            coordinate_mode=Mock(), position=AsyncMock(return_value=(12, 20)),
+            capability=lambda name: name in ("cursor_id", "cursor_hash"),
+            mouse_get_cursor_id=AsyncMock(return_value=0),
+            mouse_get_cursor_hash=AsyncMock(return_value=0x89abcdef),
+        )
+        result = await inspection.cursor()
+        self.assertEqual(result["cursor_id"], 0)
+        self.assertEqual(result["cursor_hash"], 0x89abcdef)
+        inspection.cursor_bot.mouse_get_cursor_id.assert_awaited_once_with()
+        inspection.cursor_bot.mouse_get_cursor_hash.assert_awaited_once_with()
+
     async def test_missing_cursor_image_does_not_hide_the_position(self):
         inspection = Inspection.__new__(Inspection)
         inspection.cursor_bot = SimpleNamespace(
             coordinate_mode=Mock(), position=AsyncMock(return_value=(12, 20)),
             capability=lambda name: name == "cursor_hash",
-            mouse_get_cursor_hash=AsyncMock(side_effect=RabbitError("unsupported", "No cursor image")),
+            mouse_get_cursor_hash=AsyncMock(return_value=None),
         )
         result = await inspection.cursor()
         self.assertEqual((result["x"], result["y"]), (12, 20))
         self.assertIsNone(result["cursor_hash"])
-        inspection.cursor_bot.mouse_get_cursor_hash.side_effect = RabbitError("platform_error", "Conversion failed")
-        with self.assertRaisesRegex(RabbitError, "platform_error"):
-            await inspection.cursor()
+
+    async def test_unavailable_cursor_position_is_not_unpacked_or_copied(self):
+        inspection = Inspection.__new__(Inspection)
+        inspection.cursor_bot = SimpleNamespace(
+            coordinate_mode=Mock(), position=AsyncMock(return_value=None),
+            capability=Mock(), mouse_get_cursor_hash=AsyncMock(),
+        )
+        self.assertIsNone(await inspection.cursor())
+        inspection.cursor_bot.capability.assert_not_called()
+        inspection.cursor_bot.mouse_get_cursor_hash.assert_not_awaited()
+
+    async def test_cursor_watcher_recovers_from_an_unavailable_position(self):
+        inspection = Inspection.__new__(Inspection)
+        inspection._watchers = set()
+        inspection.cursor = AsyncMock(side_effect=[None, {"x": 1, "y": 2}])
+        stopped = asyncio.Event()
+        received = []
+
+        def update(data, error):
+            received.append((data, error))
+            if data is not None:
+                stopped.set()
+
+        await asyncio.wait_for(inspection.watch_cursor(update, stopped, lambda: "native"), 2)
+        self.assertEqual(received, [
+            (None, "Cursor position is temporarily unavailable"), ({"x": 1, "y": 2}, ""),
+        ])
+        self.assertEqual(inspection._watchers, set())
 
     async def test_runner_rejects_non_python_without_starting(self):
         runner = ScriptRunner()

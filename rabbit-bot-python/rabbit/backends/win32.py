@@ -1,11 +1,14 @@
 from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
+import struct
 import time
+import zlib
 
 from PIL import ImageGrab
 
 from .._contracts import Frame, RabbitError, Screen
+from .._power import PowerRequest
 
 
 class MouseInput(ctypes.Structure):
@@ -49,6 +52,30 @@ class IconInfo(ctypes.Structure):
                 ("name", wintypes.WCHAR * 260)]
 
 
+class CursorImageInfo(ctypes.Structure):
+    _fields_ = [("icon", wintypes.BOOL), ("x", wintypes.DWORD), ("y", wintypes.DWORD),
+                ("mask", wintypes.HANDLE), ("color", wintypes.HANDLE)]
+
+
+class Bitmap(ctypes.Structure):
+    _fields_ = [("type", wintypes.LONG), ("width", wintypes.LONG), ("height", wintypes.LONG),
+                ("stride", wintypes.LONG), ("planes", wintypes.WORD), ("bits", wintypes.WORD),
+                ("pixels", ctypes.c_void_p)]
+
+
+class PowerReasonDetail(ctypes.Structure):
+    _fields_ = [("module", wintypes.HANDLE), ("identifier", ctypes.c_uint32),
+                ("count", ctypes.c_uint32), ("strings", ctypes.POINTER(wintypes.LPWSTR))]
+
+
+class PowerReason(ctypes.Union):
+    _fields_ = [("simple", wintypes.LPWSTR), ("detail", PowerReasonDetail)]
+
+
+class PowerReasonContext(ctypes.Structure):
+    _fields_ = [("version", ctypes.c_uint32), ("flags", ctypes.c_uint32), ("reason", PowerReason)]
+
+
 NAMED_KEYS = {
     "enter": 0x0D, "return": 0x0D, "escape": 0x1B, "esc": 0x1B,
     "tab": 0x09, "space": 0x20, "backspace": 0x08, "delete": 0x2E,
@@ -67,6 +94,7 @@ class Backend:
         self.user = ctypes.WinDLL("user32", use_last_error=True)
         self.gdi = ctypes.WinDLL("gdi32", use_last_error=True)
         self.shcore = ctypes.WinDLL("shcore", use_last_error=True)
+        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         self._enum_callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, ctypes.c_ssize_t)
         signatures = {
             "SetThreadDpiAwarenessContext": ([ctypes.c_void_p], ctypes.c_void_p),
@@ -88,14 +116,41 @@ class Backend:
             "GetWindowRect": ([wintypes.HWND, ctypes.POINTER(wintypes.RECT)], wintypes.BOOL),
             "GetCursorInfo": ([ctypes.POINTER(CursorInfo)], wintypes.BOOL),
             "GetIconInfoExW": ([wintypes.HANDLE, ctypes.POINTER(IconInfo)], wintypes.BOOL),
+            "GetIconInfo": ([wintypes.HANDLE, ctypes.POINTER(CursorImageInfo)], wintypes.BOOL),
+            "CopyImage": ([wintypes.HANDLE, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT], wintypes.HANDLE),
+            "DestroyCursor": ([wintypes.HANDLE], wintypes.BOOL),
+            "GetDC": ([wintypes.HWND], wintypes.HDC),
+            "ReleaseDC": ([wintypes.HWND, wintypes.HDC], ctypes.c_int),
+            "DrawIconEx": ([wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.HANDLE,
+                            ctypes.c_int, ctypes.c_int, wintypes.UINT, wintypes.HANDLE, wintypes.UINT], wintypes.BOOL),
         }
         for name, (arguments, result) in signatures.items():
             function = getattr(self.user, name)
             function.argtypes, function.restype = arguments, result
         self.shcore.GetScaleFactorForMonitor.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_int)]
         self.shcore.GetScaleFactorForMonitor.restype = ctypes.c_long
-        self.gdi.DeleteObject.argtypes = [wintypes.HANDLE]
-        self.gdi.DeleteObject.restype = wintypes.BOOL
+        gdi_signatures = {
+            "DeleteObject": ([wintypes.HANDLE], wintypes.BOOL),
+            "GetObjectW": ([wintypes.HANDLE, ctypes.c_int, ctypes.POINTER(Bitmap)], ctypes.c_int),
+            "CreateCompatibleDC": ([wintypes.HDC], wintypes.HDC),
+            "DeleteDC": ([wintypes.HDC], wintypes.BOOL),
+            "CreateDIBSection": ([wintypes.HDC, ctypes.c_void_p, wintypes.UINT,
+                                  ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD], wintypes.HANDLE),
+            "SelectObject": ([wintypes.HDC, wintypes.HANDLE], wintypes.HANDLE),
+            "GdiFlush": ([], wintypes.BOOL),
+        }
+        for name, (arguments, result) in gdi_signatures.items():
+            function = getattr(self.gdi, name)
+            function.argtypes, function.restype = arguments, result
+        power_signatures = {
+            "PowerCreateRequest": ([ctypes.POINTER(PowerReasonContext)], wintypes.HANDLE),
+            "PowerSetRequest": ([wintypes.HANDLE, ctypes.c_int], wintypes.BOOL),
+            "PowerClearRequest": ([wintypes.HANDLE, ctypes.c_int], wintypes.BOOL),
+            "CloseHandle": ([wintypes.HANDLE], wintypes.BOOL),
+        }
+        for name, (arguments, result) in power_signatures.items():
+            function = getattr(self.kernel, name)
+            function.argtypes, function.restype = arguments, result
 
     @contextmanager
     def _dpi(self):
@@ -127,6 +182,41 @@ class Backend:
 
     def permissions(self):
         return True, True, True
+
+    def keep_awake(self, display):
+        context = PowerReasonContext(version=0, flags=1)
+        context.reason.simple = "Rabbit desktop automation"
+        handle = self.kernel.PowerCreateRequest(ctypes.byref(context))
+        if not handle or handle == ctypes.c_void_p(-1).value:
+            raise RabbitError("platform_error", "Cannot create a Windows keep-awake request")
+        active = []
+
+        def release():
+            nonlocal handle
+            if not handle:
+                return
+            try:
+                for kind in reversed(active[:]):
+                    if self.kernel.PowerClearRequest(handle, kind):
+                        active.remove(kind)
+            finally:
+                # Closing the owned handle also drops any remaining requests.
+                if not self.kernel.CloseHandle(handle):
+                    raise RabbitError("platform_error", "Cannot release the Windows keep-awake request")
+                handle = None
+                active.clear()
+
+        request = PowerRequest(release)
+        try:
+            # SystemRequired = 1; DisplayRequired = 0. Request both for display.
+            for kind in ((1, 0) if display else (1,)):
+                if not self.kernel.PowerSetRequest(handle, kind):
+                    raise RabbitError("platform_error", "Cannot enable the Windows keep-awake request")
+                active.append(kind)
+        except BaseException:
+            request.release()
+            raise
+        return request
 
     def _send(self, events):
         if not events:
@@ -294,12 +384,109 @@ class Backend:
     def cursor_id(self):
         cursor = CursorInfo(size=ctypes.sizeof(CursorInfo))
         info = IconInfo(size=ctypes.sizeof(IconInfo))
-        if not self.user.GetCursorInfo(ctypes.byref(cursor)) or not self.user.GetIconInfoExW(cursor.cursor, ctypes.byref(info)):
-            raise RabbitError("platform_error", "Cannot inspect the cursor")
-        if info.mask:
-            self.gdi.DeleteObject(info.mask)
-        if info.color:
-            self.gdi.DeleteObject(info.color)
-        if not info.resource:
-            raise RabbitError("unsupported", "The cursor has no resource identifier")
-        return info.resource
+        if not self.user.GetCursorInfo(ctypes.byref(cursor)) or not cursor.cursor:
+            return 0
+        try:
+            if not self.user.GetIconInfoExW(cursor.cursor, ctypes.byref(info)):
+                return 0
+            return info.resource
+        finally:
+            if info.mask:
+                self.gdi.DeleteObject(info.mask)
+            if info.color:
+                self.gdi.DeleteObject(info.color)
+
+    def cursor_hash(self):
+        with self._dpi():
+            return self._cursor_hash()
+
+    def _cursor_snapshot(self):
+        for attempt in range(3):
+            cursor = CursorInfo(size=ctypes.sizeof(CursorInfo))
+            ctypes.set_last_error(0)
+            if not self.user.GetCursorInfo(ctypes.byref(cursor)):
+                code = ctypes.get_last_error()
+                raise RabbitError("platform_error", f"Cannot inspect the Windows cursor (GetCursorInfo, WinError {code})")
+            # Retained hidden handles remain inspectable, but are not ours to own.
+            if not cursor.cursor:
+                raise RabbitError("unsupported", "Windows did not expose a cursor image")
+            ctypes.set_last_error(0)
+            # IMAGE_CURSOR, original dimensions, no COPYRETURNORG/COPYDELETEORG:
+            # always acquire a private copy without modifying the game's cursor.
+            snapshot = self.user.CopyImage(cursor.cursor, 2, 0, 0, 0)
+            if snapshot:
+                return snapshot
+            code = ctypes.get_last_error()
+            # Reacquire only when the borrowed handle disappeared during copying.
+            if code not in (6, 1402, 1414) or attempt == 2:
+                raise RabbitError("platform_error", f"Cannot copy the Windows cursor image (CopyImage, WinError {code})")
+
+    def _cursor_hash(self):
+        info = CursorImageInfo()
+        snapshot = screen = memory = bitmap = previous = None
+        invalid_object = ctypes.c_void_p(-1).value
+        try:
+            snapshot = self._cursor_snapshot()
+            ctypes.set_last_error(0)
+            if not self.user.GetIconInfo(snapshot, ctypes.byref(info)):
+                code = ctypes.get_last_error()
+                raise RabbitError("platform_error", f"Cannot read the Windows cursor image (GetIconInfo, WinError {code})")
+            source = info.color or info.mask
+            if not source:
+                raise RabbitError("unsupported", "Windows cursor has no image bitmap")
+            bounds = Bitmap()
+            if self.gdi.GetObjectW(source, ctypes.sizeof(bounds), ctypes.byref(bounds)) != ctypes.sizeof(bounds):
+                raise RabbitError("platform_error", "Cannot read Windows cursor bitmap dimensions")
+            width, height = bounds.width, bounds.height
+            if not info.color:
+                # Monochrome cursors stack the AND and XOR masks vertically.
+                if height % 2:
+                    raise RabbitError("unsupported", "Invalid monochrome Windows cursor bitmap")
+                height //= 2
+            if not 0 < width <= 4096 or not 0 < height <= 4096:
+                raise RabbitError("unsupported", "Windows cursor bitmap is too large or empty")
+            screen = self.user.GetDC(None)
+            memory = self.gdi.CreateCompatibleDC(screen) if screen else None
+            if not screen or not memory:
+                raise RabbitError("platform_error", "Cannot create Windows cursor drawing context")
+            dib = ctypes.create_string_buffer(struct.pack("<IiiHHIIiiII", 40, width, -height, 1, 32, 0, 0, 0, 0, 0, 0))
+            pixels = ctypes.c_void_p()
+            bitmap = self.gdi.CreateDIBSection(screen, dib, 0, ctypes.byref(pixels), None, 0)
+            if not bitmap or not pixels.value:
+                raise RabbitError("platform_error", "Cannot allocate Windows cursor image")
+            previous = self.gdi.SelectObject(memory, bitmap)
+            if not previous or previous == invalid_object:
+                raise RabbitError("platform_error", "Cannot select Windows cursor bitmap")
+            result = zlib.crc32(struct.pack("<IIdd", width, height, float(info.x), float(info.y)))
+            size = width * height * 4
+            # Render on both backgrounds to retain transparency and monochrome
+            # inversion, without desktop content or undefined GDI alpha bytes.
+            for background in (b"\0\0\0\xff", b"\xff\xff\xff\xff"):
+                ctypes.memmove(pixels, background * (width * height), size)
+                ctypes.set_last_error(0)
+                if not self.user.DrawIconEx(memory, 0, 0, snapshot, width, height, 0, None, 3):
+                    code = ctypes.get_last_error()
+                    raise RabbitError("platform_error", f"Cannot draw the Windows cursor image (DrawIconEx, WinError {code})")
+                if not self.gdi.GdiFlush():
+                    raise RabbitError("platform_error", "Cannot flush Windows cursor drawing")
+                rgba = bytearray(ctypes.string_at(pixels, size))
+                for offset in range(0, size, 4):
+                    rgba[offset], rgba[offset + 2] = rgba[offset + 2], rgba[offset]
+                    rgba[offset + 3] = 255
+                result = zlib.crc32(rgba, result)
+            return result
+        finally:
+            if previous and previous != invalid_object:
+                self.gdi.SelectObject(memory, previous)
+            if bitmap:
+                self.gdi.DeleteObject(bitmap)
+            if memory:
+                self.gdi.DeleteDC(memory)
+            if screen:
+                self.user.ReleaseDC(None, screen)
+            if info.mask:
+                self.gdi.DeleteObject(info.mask)
+            if info.color:
+                self.gdi.DeleteObject(info.color)
+            if snapshot:
+                self.user.DestroyCursor(snapshot)
